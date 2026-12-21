@@ -1,38 +1,40 @@
 # Kognos
 
-**Governed knowledge and context layer for AI agents.**
+**Governed knowledge and context for AI agents.** Kognos is the Company Brain data plane in the Kognita family. Kognibase is its canonical Git-versioned Markdown vault; Kognita governs access and Kontexa runs agents. The Python package is early alpha, version 0.0.1.
 
-Kognos is part of the [Kognita](https://github.com/mze3e/kognita) ecosystem. It gives agents a knowledge and context layer where every read is governed: Kognita decides whether an agent may see a piece of knowledge, and the decision is recorded in Kognita's evidence chain.
-
-> **Status: 0.0.1 early alpha.** This release is a placeholder scaffold that reserves the `kognos` name on PyPI and npm. It exposes a version and a short description only. APIs will change without notice.
-
-## Design
-
-- **Kognibase: Markdown in Git is the source of truth.** Knowledge lives as plain Markdown notes in a Git repository. Every index is a derived view and can be rebuilt from the vault.
-- **Zero-Docker embedded index by default.** One local SQLite file, in-process, with no server and no containers:
-  - full-text search with SQLite FTS5 (BM25 ranking),
-  - vector search with `sqlite-vec` or exact `numpy` cosine similarity,
-  - graph traversal over typed `[[wikilinks]]` using an `edges` table with recursive CTEs, or `networkx` loaded in memory.
-- **Optional enterprise adapter.** PostgreSQL with `pgvector` and Apache AGE, or Neo4j, behind the same index interface, for firms that already run those systems and need multi-node scale.
-- **Kognita-enforced MCP access.** Agents reach Kognos through MCP tools whose calls pass through Kognita's `decide()` and MCP proxy. Access is authorised before retrieval, fails closed, and every answer cites the rule that permitted it.
-
-## Packages
-
-This repository holds two packages:
-
-- Python: `pip install kognos` (source in `src/kognos`)
-- JavaScript: `npm install kognos` (source in `js/`)
+Step 1 provides a stdlib-only, zero-Docker SQLite index with FTS5 search, cosine vectors, catalog filters and typed wikilink traversal. Sections can have stricter classifications than their documents. Both valid and recorded time are supported. Indexes can be rebuilt from the vault.
 
 ```bash
 pip install kognos
+kognos --version
 kognos info
+kognos doctor --vault ./vault --db ./kognos.sqlite3
+kognos index --vault ./vault --db ./kognos.sqlite3
 ```
 
-```bash
-npm install kognos
-npx kognos info
+The Firm Brain contract has nine tools: `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. Mount the dispatcher behind Kognita's MCP proxy and supply a trusted caller context. Missing or unauthorized passages and playbooks raise `NotFoundError`; missing entitlements raise `AccessDeniedError`; locked proposals raise `ProposeLockedError`. Proposals never change vault files.
+
+See [the plan](docs/PLAN.md) for the architecture and roadmap. The JavaScript scaffold remains available separately. MIT licensed; see [LICENSE](LICENSE).
+
+## Python quickstart
+
+Create a vault directory containing Markdown notes, then build and query a local index:
+
+```python
+from kognos.index import SqliteIndex
+from kognos.models import CallerContext
+from kognos.service import FirmBrainService
+
+index = SqliteIndex("kognos.sqlite3")
+index.rebuild_from_vault("./vault")
+caller = CallerContext(
+    caller_id="agent", purpose="research", collections=["policies"],
+    zones=["advisory"], max_classification="internal",
+)
+service = FirmBrainService(index)
+pack = service.get_context_pack(caller, "research", query="policy")
+print(pack["passages"])
+index.close()
 ```
 
-## License
-
-MIT. See [LICENSE](LICENSE).
+Python 3.12 or later and SQLite with FTS5 are required. For a local checkout use `pip install -e .`; `pip install -e '.[dev]'` also installs the test tooling. The index is derived data; retain the vault and back up the SQLite database separately if its proposals must be preserved.

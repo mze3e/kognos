@@ -1,0 +1,119 @@
+# Kognos plan
+
+Kognos is the Company Brain data plane inside the Kognita family, under a new ADR superseding ADR 0008. Kognibase is its canonical Git-versioned Markdown vault. Kognita is the deterministic runtime governance control plane, while Kontexa runs agents and acts. Every caller reaches Kognos through Kognita, the one way in. Importing Kognita never loads Kognos or graph or provider SDKs.
+
+## Ontology and ingestion
+
+Pluggable ontology packs start with `kognita-pwm-ontology`, followed by `kognita-<domain>-ontology`. Deep ingestion extracts typed entities and validates with SHACL, routing failures for review. Medium ingestion links entities. Light ingestion tags passages.
+
+## Vault and time
+
+Front matter contains the Know-Do-Prove minimum:
+
+- Know: `ontology_class`, `collection`, `source_ref`, `content_hash`.
+- Do: document-default `classification`, `sections` with per-anchor classification overrides, `zones`, `owner`, `approval_status` (`draft`, `in_review`, `approved`, `withdrawn`).
+- Prove: `retention_date`, `supersedes`, `valid_from`, `valid_to`, `recorded_at`, `recorded_until`.
+
+Valid and recorded time are independent half-open intervals. Append-only end records close bi-temporal timelines without erasing earlier knowledge. Vault commits remain canonical and indexes are rebuildable.
+
+## Index and deployment
+
+The default `pip install kognos` requires zero Docker: a Markdown vault and one local SQLite file. SQLite FTS5 provides BM25 text search; catalog tables filter collection, zone, classification, approval and both timelines; vectors use sqlite-vec or pure Python or numpy cosine similarity; typed `[[wikilinks]]` use an edges table and recursive CTEs or in-memory networkx. `kognos doctor` and `health()` check FTS5 availability.
+
+The `IndexBackend` interface defines `index_note`, `remove_note`, `search_text`, `search_vector`, `filter_catalog`, `neighbours`, and `rebuild_from_vault`. Optional enterprise adapters can use PostgreSQL with pgvector and Apache AGE, or Neo4j (GPLv3 or commercial), behind the same interface.
+
+## Firm Brain MCP contract
+
+Every tool is mounted behind Kognita's proxy and uses its caller scope.
+
+| Tool | Contract |
+| --- | --- |
+| `whoami()` | Return identity, purpose, entitlements, classification ceiling and draft entitlement. |
+| `get_truth_map()` | Map visible question classes to authoritative owners and systems. |
+| `get_context_pack(purpose, entity=None, ...)` | Retrieve scoped passages with optional hybrid search and entity context. |
+| `get_playbook(key)` | Return an approved playbook with key, title, body, version and publication time. |
+| `resolve_source(question_class)` | Return answerability and owner within scope. |
+| `get_passage(ref, mode="read", ...)` | Read or grep authorized notes and sections. |
+| `list_signals_since(cursor=None)` | Return a page of signals and a continuation cursor. |
+| `propose(kind, payload)` | Store a gated proposal and return its identifier. |
+| `health()` | Report index freshness, counts, FTS5 availability and backend status. |
+
+Write-back tiers are Working, Relationship, Institutional and Verified fact, each through Kognita gates. Working memory expires with the run; Relationship proposals require independent verification; Institutional proposals require knowledge-lead approval; Verified facts require a source reference. Proposals are separate from canonical vault changes.
+
+## Roadmap
+
+1. Implement the vault, SQLite catalog, FTS5, vectors, typed links, scoped nine-tool contract and CLI. Establish the new ADR and Kognita proxy integration.
+2. Improve hybrid ranking, embedding integration, citation packs and incremental indexing.
+3. Add ontology packs, Deep, Medium and Light ingestion, SHACL validation, review and entity resolution.
+4. Expand graph retrieval and add optional PostgreSQL, pgvector and Apache AGE and Neo4j adapters.
+5. Integrate Kognita write-back gates, append-only end records, signals and published playbook workflows.
+6. Connect Kontexa through Kognita and demonstrate a second domain ontology pack.
+
+## Concept
+
+| Component | Responsibility |
+| --- | --- |
+| Kontexa | Runs agents and takes actions through governed interfaces. |
+| Kognita | Authenticates callers, supplies trusted scope, and enforces governance and write-back gates. |
+| Kognos | Provides the Firm Brain retrieval and proposal service. |
+| Kognibase | Stores the canonical Git-versioned Markdown knowledge vault. |
+
+## Decisions
+
+| Decision | Rationale and boundary |
+| --- | --- |
+| Markdown in Git is canonical | Human review, history, and portable source files; indexes can be rebuilt. |
+| SQLite is the default | A local, zero-Docker deployment with no core Python dependencies. |
+| Scope is supplied by Kognita | Callers must not supply self-asserted entitlements; the proxy is the trust boundary. |
+| Separate valid and recorded time | Reconstruct both when information applied and when it was known. |
+| Proposals are not vault edits | Gated review and publication remain separate from retrieval. |
+| Ontologies and enterprise stores are adapters | Domain and deployment choices do not define the core contract. |
+
+## Storage example
+
+The supported front matter is a deliberately limited YAML subset. Times are ISO dates or timestamps and intervals include their start and exclude their end. A section override sets that section's classification; access also requires the document to be in scope.
+
+```yaml
+---
+title: Client review guide
+ontology_class: Procedure
+collection: playbooks
+classification: internal
+sections:
+  - anchor: restricted-details
+    classification: restricted
+zones: [advisory]
+owner: knowledge-team
+source_ref: policy-123
+approval_status: approved
+retention_date: 2030-01-01
+supersedes: "[[older-guide]]"
+content_hash: "sha256:example"
+valid_from: 2024-01-01
+valid_to: 2027-01-01
+recorded_at: 2024-02-01
+recorded_until: null
+playbook_key: client-review
+version: "1"
+published_at: 2024-02-01
+---
+```
+
+A supplied content hash is metadata; when absent Kognos calculates a SHA-256 hash from normalized file text. Review and publication workflows must validate supplied metadata. The SQLite proposal table is durable independently of a rebuild, so back it up separately from the rebuildable index. The current parser is a limited subset, not a general YAML implementation.
+
+## Access, time and write-back
+
+Collection and zone entitlements, approval status, and document and section classification ceilings constrain retrieval. Empty collection or zone entitlements fail closed. Valid and recorded time each default to the current instant; explicit as-of values support historical queries. Signals paginate with a cursor. These controls depend on a trusted caller context and do not replace authentication at the proxy.
+
+| Tier | Intended gate |
+| --- | --- |
+| Working | Run-scoped working memory. |
+| Relationship | Independent verification before acceptance. |
+| Institutional | Knowledge-lead approval before publication. |
+| Verified fact | Source reference and verification before publication. |
+
+The current service records proposals and enforces the lock; the tier-specific review gates and vault publication are integration work, not implemented validation guarantees.
+
+## Kognita integration points
+
+Kognita authenticates the agent, constructs `CallerContext`, mounts the dispatcher behind its MCP proxy, applies policy and proposal locks, and handles review and publication. Kognos does not authenticate callers itself. The index returns scoped citations and classification metadata to the proxy; health and signals support operational monitoring. Kognita remains independently importable without loading Kognos.
