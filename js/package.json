@@ -1,0 +1,49 @@
+{
+  "name": "kognos",
+  "version": "0.0.1",
+  "description": "Governed knowledge and context layer for AI agents. Markdown vault in Git, zero-Docker embedded SQLite index, and Kognita-enforced MCP access.",
+  "license": "MIT",
+  "author": "Ahmed Muzammil",
+  "type": "module",
+  "main": "./index.js",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./index.d.ts",
+      "import": "./index.js"
+    }
+  },
+  "bin": {
+    "kognos": "./cli.js"
+  },
+  "files": [
+    "index.js",
+    "index.d.ts",
+    "cli.js",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/*.test.mjs"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/mze3e/kognos.git",
+    "directory": "js"
+  },
+  "homepage": "https://github.com/mze3e/kognos",
+  "bugs": {
+    "url": "https://github.com/mze3e/kognos/issues"
+  },
+  "keywords": [
+    "kognos",
+    "kognita",
+    "knowledge",
+    "context",
+    "governance",
+    "mcp"
+  ],
+  "engines": {
+    "node": ">=18"
+  }
+}

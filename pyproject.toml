@@ -1,0 +1,68 @@
+[build-system]
+requires = ["hatchling>=1.25.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "kognos"
+version = "0.0.1"
+description = "Governed knowledge and context layer for AI agents. Markdown vault in Git, zero-Docker embedded SQLite index, and Kognita-enforced MCP access."
+readme = "README.md"
+requires-python = ">=3.12"
+license = "MIT"
+license-files = ["LICENSE"]
+authors = [{ name = "Ahmed Muzammil" }]
+keywords = [
+    "knowledge",
+    "context",
+    "governance",
+    "mcp",
+    "markdown",
+    "kognita",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Legal Industry",
+    "Intended Audience :: Financial and Insurance Industry",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: OS Independent",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.12",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+    "Topic :: Security",
+]
+
+# Early alpha scaffold. The core stays dependency-light, like Kognita.
+dependencies = []
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+]
+
+[project.scripts]
+kognos = "kognos.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/mze3e/kognos"
+Repository = "https://github.com/mze3e/kognos"
+Issues = "https://github.com/mze3e/kognos/issues"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/kognos"]
+
+[tool.hatch.build.targets.sdist]
+include = [
+    "src/kognos/**",
+    "tests/**",
+    "README.md",
+    "LICENSE",
+    "pyproject.toml",
+]
+exclude = [
+    "js",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+filterwarnings = ["ignore::DeprecationWarning"]
