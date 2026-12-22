@@ -126,7 +126,7 @@ class FakePostgresConnection:
         CREATE TABLE kognos_meta (graph_name text not null, key text, value text, primary key(graph_name,key));
         CREATE TABLE kognos_signals (id integer primary key autoincrement, graph_name text not null, event_type text, payload text, created_at text);
         CREATE TABLE kognos_proposals (proposal_id text, graph_name text not null, kind text, payload text, submitted_by text, status text, created_at text, primary key(graph_name,proposal_id));
-        CREATE TABLE kognos_note_events (graph_name text not null, seq integer, note_id text, field text, timestamp text, primary key(graph_name, note_id, field, timestamp));
+        CREATE TABLE kognos_note_events (graph_name text not null, seq integer primary key autoincrement, note_id text, field text, timestamp text, unique(graph_name, note_id, field, timestamp));
         ''')
 
     def execute(self, sql, params=()):
@@ -259,6 +259,7 @@ class FakeNeo4jDriver:
         self.meta = {}
         self.proposals = []
         self.end_records = {}
+        self.note_events = []
 
     def session(self, database=None):
         return self
@@ -286,6 +287,15 @@ class FakeNeo4jDriver:
         def owns(n): return n.get('index_id', 'kognos_default') == namespace
         def clean(props): return {k: v for k, v in props.items() if v is not None}
         if cypher.startswith('CREATE CONSTRAINT'): return []
+        if cypher.startswith('MATCH (e:KognosNoteEvent'):
+            return [dict(seq=e['seq'], note_id=e['note_id'], field=e['field'], timestamp=e['timestamp']) for e in self.note_events if e['index_id'] == namespace and e['seq'] > params['after']]
+        if cypher.startswith("MERGE (m:KognosMeta {index_id: $index_id, key: 'note_event_seq'})"):
+            for event in params['events']:
+                if not any(e['index_id'] == namespace and all(e[k] == event[k] for k in ('note_id', 'field', 'timestamp')) for e in self.note_events):
+                    seq = self.meta.get((namespace, 'note_event_seq'), 0) + 1
+                    self.meta[(namespace, 'note_event_seq')] = seq
+                    self.note_events.append({**event, 'index_id': namespace, 'seq': seq})
+            return [{'count': len(params['events'])}]
         if cypher.startswith('MATCH (e:KognosEndRecord'):
             if 'DELETE e' in cypher:
                 self.end_records = {k:v for k,v in self.end_records.items() if k[0] != namespace}
@@ -362,11 +372,10 @@ class FakeNeo4jDriver:
             for start, end, point in [('valid_from', 'valid_to', params['valid']), ('recorded_at', 'recorded_until', params['recorded'])]:
                 if n.get(start) and _instant(n[start]) > _instant(point): return False
                 if n.get(end) and _instant(point) >= _instant(n[end]): return False
-            if n.get('expires_at') and _instant(n['expires_at']) <= datetime.now(timezone.utc): return False
             if n.get('run_id') not in (None, '') and not n.get('expires_at') and not n.get('source_ref') and not n.get('verifier') and not n.get('knowledge_lead_approval'): return False
             return True
         if 'properties(n) AS note' in cypher:
-            return [{'note': n.copy()} for n in sorted(self.notes.values(), key=lambda n: n['note_id']) if allowed(n)][:params['limit']]
+            return [{'note': n.copy()} for n in sorted(self.notes.values(), key=lambda n: n['note_id']) if allowed(n)]
         if 'properties(n) AS source' in cypher:
             return [dict(source=self.notes[src], target=self.notes[e['target']], edge=e)
                     for src, e in self.edges if src in self.notes and e['target'] in self.notes
@@ -387,8 +396,8 @@ class FakeNeo4jDriver:
                 q = params['vector']; norm = math.sqrt(sum(x*x for x in v) * sum(x*x for x in q))
                 score = sum(x*y for x, y in zip(v, q)) / norm if norm else 0
                 if score <= 0 or score < params['min_score']: continue
-            results.append(dict(note_id=note_id, path=n['path'], anchor=anchor, title=n['title'], classification=s['classification'], content_hash=n['content_hash'], body=s['body'], score=score))
-        return sorted(results, key=lambda r: (-r['score'], r['note_id'], r['anchor']))[:params['limit']]
+            results.append(dict(note_id=note_id, path=n['path'], anchor=anchor, title=n['title'], classification=s['classification'], content_hash=n['content_hash'], body=s['body'], expires_at=n.get('expires_at'), score=score))
+        return sorted(results, key=lambda r: (-r['score'], r['note_id'], r['anchor']))
 
 
 @pytest.fixture

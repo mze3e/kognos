@@ -39,3 +39,12 @@ def unpack_signal(row):
     if isinstance(payload, dict) and isinstance(payload.get('_kognos_signal'), dict) and 'data' in payload:
         return {**row, **payload['_kognos_signal'], 'payload': payload['data']}
     return row
+
+
+def closure_signals_by_note(rows):
+    result = {}
+    for row in rows:
+        payload = row.get('payload')
+        if row.get('event_type') in ('ended', 'superseded') and isinstance(payload, dict) and payload.get('note_id'):
+            result.setdefault(payload['note_id'], row)
+    return result

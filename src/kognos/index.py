@@ -118,6 +118,10 @@ class SqliteIndex:
 
     def sync_note_events(self):
         events = current_note_events(self.list_signal_notes())
+        known = {(r['note_id'], r['field'], r['timestamp']) for r in self.list_note_events()}
+        events = [e for e in events if (e['note_id'], e['field'], e['timestamp']) not in known]
+        if not events:
+            return
         with self.conn:
             for event in events:
                 self.conn.execute("INSERT OR IGNORE INTO note_events (note_id, field, timestamp) VALUES (?,?,?)", (event["note_id"], event["field"], event["timestamp"]))
@@ -184,21 +188,21 @@ class SqliteIndex:
                 return True
         return False
 
-    def _emit_closure_signal(self, event):
+    def _emit_closure_signal(self, event, closures=None):
+        from .signals import closure_signals_by_note
         note = self.get_note(event["note_id"]) or {}
         envelope = {k: event.get(k) or note.get(k) for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}
         if not envelope.get("occurred_at"):
             envelope["occurred_at"] = event.get("recorded_until")
         envelope.setdefault("approval_status", "approved")
         payload = json.dumps({"_kognos_signal": envelope, "data": event})
-        for row in self.conn.execute("SELECT id, payload FROM signals"):
-            stored = json.loads(row[1])
-            data = stored.get("data") if isinstance(stored, dict) else {}
-            if isinstance(data, dict) and data.get("note_id") == event["note_id"] and stored.get("_kognos_signal"):
-                current = stored.get("_kognos_signal") or {}
-                if not current.get("collection") and envelope.get("collection"):
-                    self.conn.execute("UPDATE signals SET payload=? WHERE id=?", (payload, row[0]))
-                return
+        if closures is None:
+            closures = closure_signals_by_note(self.list_signals(0, 2**31-1))
+        row = closures.get(event['note_id'])
+        if row:
+            if not row.get('collection') and envelope.get('collection'):
+                self.conn.execute("UPDATE signals SET payload=? WHERE id=?", (payload, row['id']))
+            return
         self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if event.get("superseding_note_id") else "ended", payload))
 
     def sync_end_records(self, records):
@@ -447,8 +451,10 @@ class SqliteIndex:
                     self._remove(note_id)
                     summary["failed"].append({"path": path.relative_to(root).as_posix(), "error": str(exc)})
             if not ledger_conflict:
+                from .signals import closure_signals_by_note
+                closures = closure_signals_by_note(self.list_signals(0, 2**31-1)) if end_records else {}
                 for event in end_records:
-                    self._emit_closure_signal(event)
+                    self._emit_closure_signal(event, closures)
             summary["duration_ms"] = round((time.perf_counter() - start) * 1000, 3)
             if self.embedding_provider and not ledger_conflict:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))

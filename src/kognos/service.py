@@ -213,18 +213,22 @@ class FirmBrainService:
         note_after = 0
         durable_after = 0
         pending = []
+        note_pending = []
         legacy_after = None
         if isinstance(cursor, str) and cursor.startswith("v7:"):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
-                if not isinstance(state, dict) or set(state) - {"note_after", "durable_after", "pending"}:
+                if not isinstance(state, dict) or set(state) - {"note_after", "durable_after", "pending", "note_pending"}:
                     raise ValueError
                 note_after = state.get("note_after") or 0
                 durable_after = state.get("durable_after") or 0
                 pending = state.get("pending") or []
+                note_pending = state.get("note_pending") or []
                 if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in (note_after, durable_after)):
                     raise ValueError
                 if not isinstance(pending, list) or any(not isinstance(item, int) or isinstance(item, bool) or item <= 0 for item in pending):
+                    raise ValueError
+                if not isinstance(note_pending, list) or any(not isinstance(item, int) or isinstance(item, bool) or item <= 0 or item > note_after for item in note_pending):
                     raise ValueError
             except Exception as exc:
                 raise ValueError("Invalid cursor") from exc
@@ -249,13 +253,11 @@ class FirmBrainService:
                 stamp = str(stamp)
             return (stamp, str(item.get("note_id") or item.get("id") or ""), str(item.get("field") or item.get("event_type") or ""))
 
-        try:
-            if hasattr(self.index, "sync_note_events"):
-                self.index.sync_note_events()
-            stored = self.index.list_note_events(0) if hasattr(self.index, "list_note_events") else []
-        except Exception:
-            stored = []
-        if not stored:
+        if hasattr(self.index, "sync_note_events"):
+            self.index.sync_note_events()
+        if hasattr(self.index, "list_note_events"):
+            stored = self.index.list_note_events(0)
+        else:
             stored = getattr(self.index, "_memory_note_events", None)
             if stored is None:
                 stored = []
@@ -266,21 +268,34 @@ class FirmBrainService:
                 key = (event["note_id"], event["field"], event["timestamp"])
                 if key not in known:
                     stored.append({**event, "seq": len(stored) + 1})
-        visible_notes = {(item["note_id"], item["field"], item["timestamp"]): item for item in self._legacy_signals_since(caller, limit=2**31-1)["signals"]}
+        def event_key(item):
+            return (item["note_id"], item["field"], _instant(item["timestamp"]))
+
+        visible_notes = {event_key(item): item for item in self._legacy_signals_since(caller, limit=2**31-1)["signals"]}
         if legacy_after:
-            converted = [event["seq"] for event in stored if (event["timestamp"], event["note_id"], event["field"]) <= legacy_after]
-            note_after = max(converted, default=0)
+            note_after = max((event["seq"] for event in stored), default=0)
+            position = (_instant(legacy_after[0]), *legacy_after[1:])
+            note_pending = [event["seq"] for event in stored if (_instant(event["timestamp"]), event["note_id"], event["field"]) > position or event_key(event) not in visible_notes]
         legacy = []
+        deferred_notes = set(note_pending)
+        scan_notes = note_after
+        more_notes = False
         for event in stored:
-            if event["seq"] <= note_after:
+            if event["seq"] <= note_after and event["seq"] not in deferred_notes:
                 continue
-            item = visible_notes.get((event["note_id"], event["field"], event["timestamp"]))
+            item = visible_notes.get(event_key(event))
             if item and (not as_of or _instant(item["timestamp"]) <= instant):
+                if len(legacy) == limit:
+                    more_notes = True
+                    break
                 legacy.append({**item, "seq": event["seq"]})
+                deferred_notes.discard(event["seq"])
+            else:
+                deferred_notes.add(event["seq"])
+            scan_notes = max(scan_notes, event["seq"])
         note_take = min(len(legacy), limit)
         page = legacy[:note_take]
-        if note_take:
-            note_after = legacy[note_take - 1]["seq"]
+        note_after = scan_notes
         durable = self._durable_signals_since(caller, {"after": durable_after, "pending": pending}, limit=max(1, limit - note_take), instant=instant)
         if note_take < limit:
             page.extend(durable["signals"])
@@ -290,7 +305,9 @@ class FirmBrainService:
         if durable.get("next_cursor", "").startswith("v2:"):
             durable_state = json.loads(base64.urlsafe_b64decode(durable["next_cursor"][3:].encode()).decode())
         state = {"note_after": note_after, "durable_after": durable_state.get("after", durable_after), "pending": durable_state.get("pending") or []}
-        has_more = note_take < len(legacy) or bool(durable.get("has_more")) or (note_take == limit and bool(durable.get("signals") or durable.get("has_more")))
+        if deferred_notes:
+            state["note_pending"] = sorted(deferred_notes)
+        has_more = more_notes or bool(durable.get("has_more")) or (note_take == limit and bool(durable.get("signals") or durable.get("has_more")))
         next_cursor = "v7:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
         return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
 
@@ -327,7 +344,10 @@ class FirmBrainService:
             except (ValueError, TypeError):
                 future = False
             if future:
-                deferred.add(sid)
+                if self._signal_visible(caller, signal, datetime.max.replace(tzinfo=timezone.utc)):
+                    deferred.add(sid)
+                else:
+                    deferred.discard(sid)
                 scan = max(scan, sid)
                 continue
             if self._signal_visible(caller, signal, instant):

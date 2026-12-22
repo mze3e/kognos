@@ -105,6 +105,8 @@ A supplied content hash is metadata; when absent Kognos calculates a SHA-256 has
 
 Ordinary notes in the playbooks collection cannot be added or superseded through the service. A closure time may be up to five minutes before the call completes. Collection and zone entitlements, approval status, and document and section classification ceilings constrain retrieval. Empty collection or zone entitlements fail closed. Valid and recorded time each default to the current instant; explicit as-of values support historical queries. Signals paginate with a cursor. These controls depend on a trusted caller context and do not replace authentication at the proxy.
 
+Note-event cursors retain skipped events so that later access changes and later as-of times can reveal them. Durable signals outside the caller's scope are not retained in the cursor. A caller whose scope expands must restart the cursor to receive those earlier durable signals. A change to the scope or approval status of an already delivered note does not currently create another note event.
+
 | Tier | Intended gate |
 | --- | --- |
 | Working | Run-scoped working memory. |

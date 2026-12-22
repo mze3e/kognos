@@ -15,7 +15,9 @@ from ..vault import _instant, extract_links, load_note, vault_paths, read_end_re
 
 
 def _iso_out(val):
-    return val.isoformat() if isinstance(val, (datetime, date)) else val
+    if isinstance(val, datetime):
+        return _instant(val).isoformat()
+    return val.isoformat() if isinstance(val, date) else val
 
 
 class PostgresAgeIndexBackend:
@@ -366,13 +368,17 @@ class PostgresAgeIndexBackend:
 
     def sync_note_events(self):
         from kognos.vault import current_note_events
-        for event in current_note_events(self.list_signal_notes()):
+        known = {(r['note_id'], r['field'], _instant(r['timestamp']).isoformat()) for r in self.list_note_events()}
+        events = current_note_events(self.list_signal_notes())
+        events = [event for event in events if (event['note_id'], event['field'], _instant(event['timestamp']).isoformat()) not in known]
+        for event in events:
             self._execute("INSERT INTO kognos_note_events (graph_name,note_id,field,timestamp) VALUES (%s,%s,%s,%s) ON CONFLICT DO NOTHING", (self.graph_name, event['note_id'], event['field'], event['timestamp']))
-        self._commit()
+        if events and self._owned:
+            self._commit()
 
     def list_note_events(self, after=0):
         rows = self._execute("SELECT seq,note_id,field,timestamp FROM kognos_note_events WHERE graph_name=%s AND seq>%s ORDER BY seq", (self.graph_name, after)).fetchall()
-        return [dict(seq=row[0], note_id=row[1], field=row[2], timestamp=row[3]) for row in rows]
+        return [dict(seq=row[0], note_id=row[1], field=row[2], timestamp=_instant(row[3]).isoformat()) for row in rows]
 
     def list_signal_notes(self):
         rows = self._execute("SELECT note_id FROM kognos_notes WHERE graph_name = %s AND ontology_class = %s ORDER BY note_id", (self.graph_name, 'Signal')).fetchall()
@@ -539,8 +545,10 @@ class PostgresAgeIndexBackend:
                     self._index_note(note)
                     summary['updated' if note_id in existing else 'added'] += 1
             if not ledger_conflict:
+                from kognos.signals import closure_signals_by_note
+                closures = closure_signals_by_note(self.list_signals(0, 2**31-1)) if records else {}
                 for event in records:
-                    self._emit_closure_signal(event)
+                    self._emit_closure_signal(event, closures)
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
             meta_rows = [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]
             if not ledger_conflict:
@@ -557,19 +565,21 @@ class PostgresAgeIndexBackend:
         self.sync_note_events()
         return summary
 
-    def _emit_closure_signal(self, event):
+    def _emit_closure_signal(self, event, closures=None):
+        from kognos.signals import closure_signals_by_note
         note = self.get_note(event['note_id']) or {}
         envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
         if not envelope.get('occurred_at'):
             envelope['occurred_at'] = event.get('recorded_until')
         envelope['approval_status'] = envelope.get('approval_status') or 'approved'
         payload = {'_kognos_signal': envelope, 'data': event}
-        for row in self.list_signals(0, 2**31-1):
-            stored = row.get('payload') if isinstance(row.get('payload'), dict) else {}
-            if row.get('event_type') in ('ended', 'superseded') and (row.get('note_id') or stored.get('note_id')) == event['note_id']:
-                if not row.get('collection') and envelope.get('collection'):
-                    self._execute("UPDATE kognos_signals SET payload=%s WHERE graph_name=%s AND id=%s", (json.dumps(payload), self.graph_name, row['id']))
-                return
+        if closures is None:
+            closures = closure_signals_by_note(self.list_signals(0, 2**31-1))
+        row = closures.get(event['note_id'])
+        if row:
+            if not row.get('collection') and envelope.get('collection'):
+                self._execute("UPDATE kognos_signals SET payload=%s WHERE graph_name=%s AND id=%s", (json.dumps(payload), self.graph_name, row['id']))
+            return
         self._execute("INSERT INTO kognos_signals (graph_name,event_type,payload,created_at) VALUES (%s,%s,%s,%s)", (self.graph_name, 'superseded' if event.get('superseding_note_id') else 'ended', json.dumps(payload), datetime.now(timezone.utc).isoformat()))
 
     incremental_index = sync_vault
