@@ -17,6 +17,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .index import SqliteIndex, check_fts5_available
+from .vault import _instant
 from .models import CallerContext, CatalogFilter, TruthMapEntry, classification_at_most
 
 
@@ -63,7 +64,7 @@ class FirmBrainService:
         pool = max(50, 5 * limit)
         hits = self.index.search_text(text, limit=pool, filters=f) if text_weight else []
         provider = self.index.embedding_provider
-        if query_vector is None and provider and vector_weight:
+        if query_vector is None and provider and vector_weight and (getattr(provider, "is_local", False) is True or self.index.remote_max_classification is not None):
             query_vector = provider.embed_query(text)
         vector_hits = self.index.search_vector(query_vector, limit=pool, filters=f) if query_vector is not None and vector_weight else []
         fused = {}
@@ -135,6 +136,8 @@ class FirmBrainService:
                 if not sections: raise NotFoundError("Passage unavailable")
             return {"note_id": r["note_id"], "path": r["path"], "content_hash": r["content_hash"], "sections": sections, "body": self._render(sections)}
         if not query: raise ValueError("A grep query is required")
+        if len(query) > 256 or re.search(r"\([^)]*[+*][^)]*\)[+*{]", query):
+            raise ValueError("Unsafe grep expression")
         try:
             pattern = re.compile(query)
         except re.error as exc:
@@ -160,8 +163,10 @@ class FirmBrainService:
             if r["collection"] not in f.collections or not set(zones).intersection(f.zones): continue
             if not classification_at_most(r["classification"], f.max_classification): continue
             if r["approval_status"] not in (["approved", "draft", "in_review"] if f.allow_drafts else ["approved"]): continue
+            now = datetime.now(timezone.utc)
+            if r["recorded_at"] and _instant(r["recorded_at"]) > now: continue
             for field, kind in (("recorded_at", "new"), ("valid_to", "ended"), ("recorded_until", "ended")):
-                if r[field]: records.append({"note_id": r["note_id"], "kind": kind, "timestamp": r[field], "field": field})
+                if r[field] and _instant(r[field]) <= now: records.append({"note_id": r["note_id"], "kind": kind, "timestamp": r[field], "field": field})
             if r["supersedes"] and r["recorded_at"]: records.append({"note_id": r["note_id"], "kind": "superseded", "timestamp": r["recorded_at"], "field": "supersedes"})
         records.sort(key=lambda x: (x["timestamp"], x["note_id"], x["field"]))
         if cursor:
@@ -197,7 +202,7 @@ class FirmBrainService:
         except ValueError:
             vector_ok = False
         summary = json.loads(metadata["last_sync_summary"]) if metadata.get("last_sync_summary") else None
-        return {"status": "ok" if fts and vector_ok and not (summary and summary.get("failed")) else "degraded", "fts5_available": fts, "sqlite_version": sqlite3.sqlite_version, "note_count": conn.execute("SELECT count(*) FROM notes").fetchone()[0], "section_count": conn.execute("SELECT count(*) FROM sections").fetchone()[0], "edge_count": conn.execute("SELECT count(*) FROM edges").fetchone()[0], "last_indexed_at": metadata.get("last_indexed_at"), "backend": "sqlite", "vault_root": metadata.get("vault_root"), "db_path": self.index.db_path, "vector_count": conn.execute("SELECT count(*) FROM vectors").fetchone()[0], "last_sync_summary": json.loads(metadata["last_sync_summary"]) if metadata.get("last_sync_summary") else None}
+        return {"status": "ok" if fts and vector_ok and not (summary and summary.get("failed")) else "degraded", "fts5_available": fts, "sqlite_version": sqlite3.sqlite_version, "note_count": conn.execute("SELECT count(*) FROM notes").fetchone()[0], "section_count": conn.execute("SELECT count(*) FROM sections").fetchone()[0], "edge_count": conn.execute("SELECT count(*) FROM edges").fetchone()[0], "last_indexed_at": metadata.get("last_indexed_at"), "backend": "sqlite",  "vector_count": conn.execute("SELECT count(*) FROM vectors").fetchone()[0], "last_sync_summary": {k: (len(v) if isinstance(v, list) else v) for k, v in summary.items()} if summary else None}
 
 
 KognosService = FirmBrainService

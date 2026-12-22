@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import difflib
 import re
 from dataclasses import fields
 from datetime import date, datetime, timezone
@@ -69,7 +70,7 @@ def parse_front_matter(text: str) -> tuple[dict, str]:
             item = None
         elif current and stripped.startswith("- "):
             if not isinstance(data[current], list):
-                raise ValueError(f"Invalid list: {current}")
+                raise ValueError("Invalid front matter list")
             value = stripped[2:].strip()
             if re.match(r"^[\w-]+:\s", value):
                 key, val = value.split(":", 1)
@@ -82,7 +83,7 @@ def parse_front_matter(text: str) -> tuple[dict, str]:
             key, value = stripped.split(":", 1)
             item[key.strip()] = _scalar(value)
         else:
-            raise ValueError(f"Unsupported front matter: {stripped}")
+            raise ValueError("Unsupported front matter syntax")
     return data, "".join(lines[end + 1:])
 
 
@@ -92,24 +93,45 @@ def slugify(heading: str) -> str:
 
 def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
     overrides = {s.anchor: s.classification for s in fm.sections}
-    result = []
-    counts: dict[str, int] = {}
+    if len(overrides) != len(fm.sections):
+        raise ValueError("Duplicate section override")
+    result, used, stack = [], set(), []
     heading, level, anchor, content = "", 0, "__preamble__", []
+    effective = fm.classification
+    fence = None
     def flush():
         if content or level:
-            result.append(NoteSection(anchor, heading, level, "".join(content).strip(), max((fm.classification, overrides.get(anchor, fm.classification)), key=classification_rank)))
+            result.append(NoteSection(anchor, heading, level, "".join(content).strip(), effective))
     for line in body.splitlines(keepends=True):
-        match = re.match(r"^(#{1,3})\s+(.+?)\s*#*\s*$", line.rstrip())
+        marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+        if marker:
+            token = marker.group(1)
+            if fence is None:
+                fence = (token[0], len(token))
+            elif token[0] == fence[0] and len(token) >= fence[1] and not line[marker.end():].strip():
+                fence = None
+            content.append(line)
+            continue
+        match = None if fence else re.match(r"^(#{1,3})\s+(.+?)\s*#*\s*$", line.rstrip())
         if match:
             flush()
             heading, level = match.group(2), len(match.group(1))
             base = slugify(heading)
-            counts[base] = counts.get(base, 0) + 1
-            anchor = base if counts[base] == 1 else f"{base}-{counts[base]}"
+            anchor, suffix = base, 2
+            while anchor in used:
+                anchor = f"{base}-{suffix}"
+                suffix += 1
+            used.add(anchor)
+            while stack and stack[-1][0] >= level:
+                stack.pop()
+            effective = max([fm.classification, overrides.get(anchor, fm.classification), *(v for _, v in stack)], key=classification_rank)
+            stack.append((level, effective))
             content = []
         else:
             content.append(line)
     flush()
+    if set(overrides) - used:
+        raise ValueError("Unmatched section override")
     return result
 
 
@@ -131,9 +153,17 @@ def load_note(path: Path | str, vault_root: Path | str, *, data: bytes | None = 
     raw = (path.read_bytes() if data is None else data).decode("utf-8")
     data, body = parse_front_matter(raw)
     known = {f.name for f in fields(NoteFrontMatter)} - {"extra"}
+    if "classification" not in data:
+        raise ValueError("Missing classification")
+    if any(k not in known and difflib.get_close_matches(k.casefold(), known, n=1, cutoff=0.8) for k in data):
+        raise ValueError("Unrecognized front matter key")
     kwargs = {k: v for k, v in data.items() if k in known}
     kwargs["sections"] = [SectionOverride(**x) for x in (kwargs.get("sections") or [])]
     kwargs["zones"] = kwargs.get("zones") or []
+    if isinstance(kwargs["zones"], str):
+        kwargs["zones"] = [kwargs["zones"]]
+    if kwargs.get("approval_status", "draft") not in ("draft", "in_review", "approved", "withdrawn"):
+        raise ValueError("Invalid approval status")
     kwargs["extra"] = {k: v for k, v in data.items() if k not in known}
     fm = NoteFrontMatter(**kwargs)
     for name in ("valid_from", "valid_to", "recorded_at", "recorded_until", "retention_date", "published_at"):
@@ -142,13 +172,15 @@ def load_note(path: Path | str, vault_root: Path | str, *, data: bytes | None = 
             try:
                 _instant(value)
             except (ValueError, TypeError) as exc:
-                raise ValueError(f"Invalid {name}: {value}") from exc
+                raise ValueError(f"Invalid {name}") from exc
     classification_rank(fm.classification)
     for override in fm.sections:
         classification_rank(override.classification)
     note_id = path.relative_to(root).with_suffix("").as_posix()
-    digest = fm.content_hash or content_hash(raw)
-    return VaultNote(note_id, path.relative_to(root), fm, body, parse_sections(body, fm), extract_links(body, note_id, fm.supersedes), digest, raw)
+    digest = content_hash(raw)
+    note = VaultNote(note_id, path.relative_to(root), fm, body, parse_sections(body, fm), extract_links(body, note_id, fm.supersedes), digest, raw)
+    note.source_path = path.resolve()
+    return note
 
 
 def vault_paths(root: Path):
