@@ -276,6 +276,7 @@ class FakeNeo4jDriver:
 
     def run(self, cypher, params):
         import math
+        from datetime import datetime, timezone
         from kognos.vault import _instant
         self.calls.append((cypher, params.copy()))
         namespace = params['index_id']
@@ -358,6 +359,7 @@ class FakeNeo4jDriver:
             for start, end, point in [('valid_from', 'valid_to', params['valid']), ('recorded_at', 'recorded_until', params['recorded'])]:
                 if n.get(start) and _instant(n[start]) > _instant(point): return False
                 if n.get(end) and _instant(point) >= _instant(n[end]): return False
+            if n.get('expires_at') and _instant(n['expires_at']) <= datetime.now(timezone.utc): return False
             return True
         if 'properties(n) AS note' in cypher:
             return [{'note': n.copy()} for n in sorted(self.notes.values(), key=lambda n: n['note_id']) if allowed(n)][:params['limit']]

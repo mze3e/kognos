@@ -1,9 +1,23 @@
 """Encoding for scoped durable events across index backends."""
 from datetime import datetime, timezone
 
+RESERVED_SIGNAL_TYPES = {"playbook_workflow", "ended", "superseded"}
+
+
+def is_reserved_signal_type(event_type):
+    return not isinstance(event_type, str) or event_type in RESERVED_SIGNAL_TYPES or event_type.startswith(("_", "kognos."))
+
+
+def assert_recordable_signal(event_type, payload):
+    """Reserved types may be stored only as scoped internal envelopes."""
+    if is_reserved_signal_type(event_type) and not (
+        isinstance(payload, dict) and isinstance(payload.get("_kognos_signal"), dict) and "data" in payload
+    ):
+        raise ValueError("Reserved internal signal type")
+
 
 def emit_signal(index, caller, event_type, payload, collection, zones, classification='internal', approval_status='approved', occurred_at=None):
-    if not isinstance(event_type, str) or event_type in {"playbook_workflow", "ended", "superseded"} or event_type.startswith(("_", "kognos.")):
+    if is_reserved_signal_type(event_type):
         raise ValueError("Reserved internal signal type")
     from .models import classification_at_most
     from .vault import _instant

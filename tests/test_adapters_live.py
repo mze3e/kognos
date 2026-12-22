@@ -60,3 +60,43 @@ def test_live_concurrent_writes(live_backend):
         ids = list(pool.map(write, range(8)))
     assert len(set(ids)) == 8
     assert len(live_backend.list_signals()) == 8
+
+
+def test_live_closures_and_step4_regressions(live_backend, tmp_path):
+    from kognos.models import CatalogFilter, CallerContext
+    from kognos.vault import write_end_record
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    (vault / 'a.md').write_text('---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nvalid_from: 2020-01-01\nrecorded_at: 2020-01-01\nsource_ref: policy-1\n---\n# A\nhello related:: [[b]]\n')
+    (vault / 'b.md').write_text('---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\n# B\nworld\n')
+    live_backend.sync_vault(vault)
+    write_end_record(vault, {'note_id': 'a', 'valid_to': '2023-01-01', 'recorded_until': '2024-01-01'})
+    live_backend.sync_vault(vault)
+    assert live_backend.get_end_record('a')['valid_to'] == '2023-01-01'
+    scope = CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal')
+    assert live_backend.filter_catalog(CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal', as_of_valid='2022-12-31', as_of_recorded='2024-01-01'))
+    assert not any(row['note_id'] == 'a' for row in live_backend.filter_catalog(CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal', as_of_valid='2023-01-01', as_of_recorded='2024-01-01')))
+    live_backend.get_sections('b')
+    hits = live_backend.neighbours('a', filters=scope)
+    if hits:
+        citation = hits[0].citations[0]
+        for key in ('path', 'source_ref', 'approval_status', 'source_kind'):
+            assert key in citation
+    if hasattr(live_backend, 'conn'):
+        from kognos.adapters.postgres import PostgresAgeIndexBackend
+        other = PostgresAgeIndexBackend(dsn=__import__('os').environ['KOGNOS_TEST_POSTGRES_DSN'], graph_name=live_backend.graph_name)
+        try:
+            other.get_sections('b')
+            assert other.neighbours('a') == []
+        finally:
+            other.close()
+    if hasattr(live_backend, 'driver'):
+        rebuilt = tmp_path / 'other'
+        rebuilt.mkdir()
+        live_backend.rebuild_from_vault(rebuilt)
+        assert live_backend.get_vault_root() == str(rebuilt.resolve())
+        live_backend.sync_vault(rebuilt)
+    caller = CallerContext('agent', 'help', ['policies'], ['advisory'], 'internal')
+    service = FirmBrainService(live_backend, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
+    if hasattr(live_backend, 'get_note') and live_backend.get_note('b'):
+        service.propose(caller, 'working', {'text': 'hello', 'run_id': 'live-run'})

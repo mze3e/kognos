@@ -311,6 +311,8 @@ class PostgresAgeIndexBackend:
         return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     def record_signal(self, event_type, payload):
+        from kognos.signals import assert_recordable_signal
+        assert_recordable_signal(event_type, payload)
         try:
             row = self._execute("INSERT INTO kognos_signals (graph_name,event_type,payload,created_at) VALUES (%s,%s,%s,%s) RETURNING id", (self.graph_name,event_type,json.dumps(payload),datetime.now(timezone.utc).isoformat())).fetchone()
             self._commit()

@@ -204,10 +204,22 @@ class FirmBrainService:
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValueError("Limit must be positive")
         # Legacy note cursors remain readable for existing integrations.
-        if isinstance(cursor, str) and cursor and not cursor.isdigit() and not cursor.startswith(("signal:", "v2:")):
+        if isinstance(cursor, str) and cursor and not cursor.isdigit() and not cursor.startswith(("signal:", "v2:", "v3:")):
             return self._legacy_signals_since(caller, cursor, limit=limit)
         pending = []
-        if isinstance(cursor, str) and cursor.startswith("v2:"):
+        merge_offset = 0
+        merge_cursor = cursor is None or cursor == ""
+        if isinstance(cursor, str) and cursor.startswith("v3:"):
+            try:
+                state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
+                merge_offset = state["offset"]
+                if not isinstance(merge_offset, int) or merge_offset < 0:
+                    raise ValueError
+            except Exception as exc:
+                raise ValueError("Invalid cursor") from exc
+            merge_cursor = True
+            cursor = 0
+        elif isinstance(cursor, str) and cursor.startswith("v2:"):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
                 after, pending = state["after"], state["pending"]
@@ -225,10 +237,27 @@ class FirmBrainService:
             raise ValueError("Invalid cursor")
         now = datetime.now(timezone.utc)
         instant = min(_instant(as_of), now) if as_of else now
-        if cursor is None and as_of is None and not any(self._signal_visible(caller, x, instant) for x in self.index.list_signals(0, 100000)):
+        stored = self.index.list_signals(0, 100000)
+        visible_stored = any(self._signal_visible(caller, x, instant) for x in stored)
+        if merge_cursor and as_of is None and not visible_stored:
             legacy = self._legacy_signals_since(caller, limit=limit)
             if legacy["signals"]:
                 return {**legacy, "next_cursor": legacy["cursor"], "has_more": len(legacy["signals"]) == limit}
+        if merge_cursor and as_of is None and visible_stored:
+            durable = self.list_signals_since(caller, 0, limit=2**31-1, as_of=as_of)["signals"]
+            legacy = self._legacy_signals_since(caller, limit=2**31-1)["signals"]
+            merged = sorted(
+                [*legacy, *durable],
+                key=lambda item: (
+                    item.get("timestamp") or item.get("occurred_at") or item.get("created_at") or "",
+                    str(item.get("note_id") or item.get("id") or ""),
+                    str(item.get("field") or item.get("event_type") or ""),
+                ),
+            )
+            page = merged[merge_offset:merge_offset + limit]
+            next_offset = merge_offset + len(page)
+            next_cursor = "v3:" + base64.urlsafe_b64encode(json.dumps({"offset": next_offset}, separators=(",", ":")).encode()).decode()
+            return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": next_offset < len(merged)}
         rows = self.index.list_signals(0, 2**31-1)
         candidates = [x for x in rows if x["id"] > after or x["id"] in pending]
         visible = []
@@ -354,7 +383,36 @@ class FirmBrainService:
             decision = self._playbook_gate(caller, "deprecate_playbook", item)
             item.update(deprecation_reason=reason, deprecation_decision_id=decision["decision_id"], deprecation_evidence_id=decision["evidence_id"])
         item["status"] = target
-        return self._save_playbook(caller, item)
+        saved = self._save_playbook(caller, item)
+        if target == "deprecated":
+            self._close_published_playbook(caller, saved, reason)
+        return saved
+
+    def _close_published_playbook(self, caller, item, reason):
+        from pathlib import Path
+        from .vault import write_end_record, read_end_records
+        citation = item.get("citation") or {}
+        note_id = citation.get("note_id")
+        if not note_id:
+            try:
+                note_id = self._vault_playbook(caller, item["key"])["citation"]["note_id"]
+            except NotFoundError:
+                return
+        if self.index.get_end_record(note_id):
+            return
+        root = Path(self.index.get_vault_root()).resolve()
+        if any(event["note_id"] == note_id for event in read_end_records(root)):
+            return
+        note = self.index.get_note(note_id) or {}
+        now = datetime.now(timezone.utc).isoformat()
+        event = {"note_id": note_id, "valid_to": now, "recorded_until": now, "reason": reason or "deprecated",
+                 "decision_id": item.get("deprecation_decision_id"), "evidence_id": item.get("deprecation_evidence_id"),
+                 "actor": caller.caller_id, "action_at": now, "occurred_at": now,
+                 "collection": note.get("collection") or item["collection"], "zones": note.get("zones") or item["zones"],
+                 "classification": note.get("classification") or item["classification"],
+                 "approval_status": note.get("approval_status") or "approved"}
+        write_end_record(root, event)
+        self.index.record_end_record(event)
 
     def submit_playbook_for_review(self, caller, key, version):
         return self._transition_playbook(caller, key, version, "draft", "review")
@@ -538,10 +596,14 @@ class FirmBrainService:
         if not row:
             raise NotFoundError("Proposal unavailable")
         payload = row["payload"]
-        if row["submitted_by"] != caller.caller_id or payload.get("content_hash") != note.content_hash:
+        if row["submitted_by"] != caller.caller_id:
+            raise AccessDeniedError("Proposal does not match note")
+        if "content_hash" in payload and payload.get("content_hash") != note.content_hash:
+            raise AccessDeniedError("Proposal does not match note")
+        if "note_id" in payload and payload.get("note_id") != note.note_id:
             raise AccessDeniedError("Proposal does not match note")
         for key in ("collection", "zones", "classification", "approval_status"):
-            if payload.get(key) != getattr(note.front_matter, key):
+            if key in payload and payload.get(key) != getattr(note.front_matter, key):
                 raise AccessDeniedError("Proposal scope does not match note")
         return self.apply_writeback(caller, row["kind"], note)
 

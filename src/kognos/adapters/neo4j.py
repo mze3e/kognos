@@ -295,6 +295,8 @@ RETURN note_count, section_count, edge_count, vector_count''')
         return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     def record_signal(self, event_type, payload):
+        from kognos.signals import assert_recordable_signal
+        assert_recordable_signal(event_type, payload)
         rows = self._run('''MERGE (m:KognosMeta {index_id: $index_id, key: 'signal_sequence'})
 ON CREATE SET m.value = 0 SET m.value = m.value + 1
 CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_type, payload: $payload, created_at: $created_at}) RETURN s.id AS id''', {'event_type': event_type, 'payload': json.dumps(payload), 'created_at': datetime.now(timezone.utc).isoformat()})

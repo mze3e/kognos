@@ -125,6 +125,8 @@ class SqliteIndex:
         return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     def record_signal(self, event_type: str, payload: dict[str, Any]) -> int:
+        from .signals import assert_recordable_signal
+        assert_recordable_signal(event_type, payload)
         with self.conn:
             return self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", (event_type, json.dumps(payload))).lastrowid
 
