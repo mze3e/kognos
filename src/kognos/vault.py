@@ -211,3 +211,20 @@ def is_active_at(note_or_fm: VaultNote | NoteFrontMatter, as_of_valid: str | Non
         if (start and _instant(start) > t) or (end and t >= _instant(end)):
             return False
     return True
+
+
+def write_end_record(root, event):
+    """Create an exclusively created closure ledger entry."""
+    import json
+    ledger = Path(root).resolve() / ".kognos" / "end-records"
+    ledger.mkdir(parents=True, exist_ok=True)
+    path = ledger / (hashlib.sha256(event["note_id"].encode()).hexdigest() + ".md")
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(event, sort_keys=True) + "\n")
+    return path
+
+
+def read_end_records(root):
+    import json
+    ledger = Path(root).resolve() / ".kognos" / "end-records"
+    return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(ledger.glob("*.md"))]

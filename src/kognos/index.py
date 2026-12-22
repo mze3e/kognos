@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
-from .vault import _instant, load_note, vault_paths, extract_links
+from .vault import _instant, load_note, vault_paths, extract_links, read_end_records
 
 PARSER_VERSION = "4"
 
@@ -35,6 +35,11 @@ class IndexBackend(Protocol):
     def get_sections(self, note_id: str, anchor: str | None = None) -> list[dict[str, Any]]: ...
     def list_signal_notes(self) -> list[dict[str, Any]]: ...
     def list_signals(self, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]: ...
+    def record_end_record(self, event: dict, replacement: VaultNote | None = None) -> None: ...
+    def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
+        from kognos.signals import emit_signal
+        return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
+
     def record_signal(self, event_type: str, payload: dict[str, Any]) -> int: ...
     def record_proposal(self, proposal_id: str, kind: str, payload: dict[str, Any], submitted_by: str, status: str = "pending") -> dict[str, Any]: ...
     def stats(self) -> dict[str, Any]: ...
@@ -74,6 +79,7 @@ class SqliteIndex:
         CREATE INDEX IF NOT EXISTS vectors_note ON vectors(note_id);
         CREATE TABLE IF NOT EXISTS fts_rows (note_id TEXT, fts_rowid INTEGER);
         CREATE INDEX IF NOT EXISTS fts_rows_note ON fts_rows(note_id);
+        CREATE TABLE IF NOT EXISTS end_records (note_id TEXT PRIMARY KEY, valid_to TEXT NOT NULL, recorded_until TEXT NOT NULL, event_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS proposals (proposal_id TEXT PRIMARY KEY, caller_id TEXT, kind TEXT, payload TEXT, created_at TEXT);
         """)
@@ -107,11 +113,29 @@ class SqliteIndex:
 
     def list_signals(self, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM signals WHERE id>? ORDER BY id LIMIT ?", (after_id, limit))
-        return [{**dict(row), "payload": json.loads(row["payload"])} for row in rows]
+        from .signals import unpack_signal
+        return [unpack_signal({**dict(row), "payload": json.loads(row["payload"])}) for row in rows]
+
+    def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
+        from .signals import emit_signal
+        return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     def record_signal(self, event_type: str, payload: dict[str, Any]) -> int:
         with self.conn:
             return self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", (event_type, json.dumps(payload))).lastrowid
+
+    def record_end_record(self, event, replacement=None):
+        with self.conn:
+            self.conn.execute("INSERT INTO end_records VALUES (?,?,?,?)", (event["note_id"], event["valid_to"], event["recorded_until"], json.dumps(event)))
+            if replacement is not None:
+                if self.get_note(replacement.note_id) is not None:
+                    raise ValueError("Replacement already exists")
+                self._index(replacement)
+            self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if replacement else "ended", json.dumps(event)))
+
+    def get_end_record(self, note_id):
+        row = self.conn.execute("SELECT event_json FROM end_records WHERE note_id=?", (note_id,)).fetchone()
+        return json.loads(row[0]) if row else None
 
     def record_proposal(self, proposal_id: str, kind: str, payload: dict[str, Any], submitted_by: str, status: str = "pending") -> dict[str, Any]:
         if status != "pending":
@@ -219,7 +243,7 @@ class SqliteIndex:
         if not root.is_dir():
             raise ValueError("Vault root must be an existing directory")
         with self.conn:
-            for table in ("notes", "note_zones", "sections", "notes_fts", "fts_rows", "edges", "vectors", "file_metadata"):
+            for table in ("notes", "note_zones", "sections", "notes_fts", "fts_rows", "edges", "vectors", "file_metadata", "end_records"):
                 self.conn.execute(f"DELETE FROM {table}")
             self.conn.execute("DELETE FROM metadata WHERE key IN ('last_sync_summary', 'embedding_model', 'hash_dimensions', 'parser_version', 'vault_root')")
         summary = self.sync_vault(root)
@@ -237,6 +261,7 @@ class SqliteIndex:
         previous_root = self.conn.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
         if previous_root and previous_root[0] != str(root):
             raise ValueError("Index belongs to a different vault; rebuild it first")
+        end_records = read_end_records(root)
         start = time.perf_counter()
         model_row = self.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
         if model_row and not self.embedding_provider and self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
@@ -251,6 +276,13 @@ class SqliteIndex:
         existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
         summary = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0, "failed": []}
         with self.conn:
+            for event in end_records:
+                existing_end = self.get_end_record(event["note_id"])
+                if existing_end and existing_end != event:
+                    raise ValueError("Conflicting end records")
+                if not existing_end:
+                    self.conn.execute("INSERT INTO end_records VALUES (?,?,?,?)", (event["note_id"], event["valid_to"], event["recorded_until"], json.dumps(event)))
+                    self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if event.get("superseding_note_id") else "ended", json.dumps(event)))
             for note_id in sorted(existing.keys() - paths.keys()):
                 self._remove(note_id)
                 summary["removed"] += 1
@@ -315,6 +347,11 @@ class SqliteIndex:
             if f.ontology_class and d["ontology_class"] != f.ontology_class: continue
             if f.owner and d["owner"] != f.owner: continue
             active = True
+            closure = self.get_end_record(d["note_id"])
+            recorded_point = _instant(f.as_of_recorded) if f.as_of_recorded else now
+            if closure and recorded_point >= _instant(closure["recorded_until"]):
+                d["valid_to"] = closure["valid_to"]
+                d["recorded_until"] = closure["recorded_until"]
             for start, end, point in (("valid_from", "valid_to", f.as_of_valid), ("recorded_at", "recorded_until", f.as_of_recorded)):
                 t = _instant(point) if point else now
                 if (d[start] and _instant(d[start]) > t) or (d[end] and t >= _instant(d[end])):

@@ -1,0 +1,25 @@
+"""Encoding for scoped durable events across index backends."""
+from datetime import datetime, timezone
+
+
+def emit_signal(index, caller, event_type, payload, collection, zones, classification='internal', approval_status='approved', occurred_at=None):
+    from .models import classification_at_most
+    from .vault import _instant
+    if collection not in caller.collections or not zones or not set(zones).intersection(caller.zones):
+        raise PermissionError('Signal scope unavailable')
+    if not classification_at_most(classification, caller.max_classification):
+        raise PermissionError('Signal classification unavailable')
+    if approval_status not in ('approved', 'draft'):
+        raise ValueError('Invalid signal approval status')
+    now = datetime.now(timezone.utc).isoformat()
+    occurred = _instant(occurred_at).isoformat() if occurred_at else now
+    envelope = {'collection': collection, 'zones': list(zones), 'classification': classification,
+                'approval_status': approval_status, 'occurred_at': occurred, 'recorded_at': now}
+    return index.record_signal(event_type, {'_kognos_signal': envelope, 'data': payload})
+
+
+def unpack_signal(row):
+    payload = row.get('payload')
+    if isinstance(payload, dict) and isinstance(payload.get('_kognos_signal'), dict) and 'data' in payload:
+        return {**row, **payload['_kognos_signal'], 'payload': payload['data']}
+    return row

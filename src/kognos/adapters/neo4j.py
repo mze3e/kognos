@@ -280,7 +280,12 @@ RETURN note_count, section_count, edge_count, vector_count''')
 
     def list_signals(self, after_id=0, limit=50):
         rows = self._run('MATCH (s:KognosSignal {index_id: $index_id}) WHERE s.id > $after_id RETURN properties(s) AS item ORDER BY s.id LIMIT $limit', {'after_id': after_id, 'limit': limit})
-        return [{**r['item'], 'payload': json.loads(r['item']['payload'])} for r in rows]
+        from kognos.signals import unpack_signal
+        return [unpack_signal({**r['item'], 'payload': json.loads(r['item']['payload'])}) for r in rows]
+
+    def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
+        from kognos.signals import emit_signal
+        return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     def record_signal(self, event_type, payload):
         rows = self._run('''MERGE (m:KognosMeta {index_id: $index_id, key: 'signal_sequence'})

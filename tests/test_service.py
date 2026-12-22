@@ -39,7 +39,9 @@ def test_playbook_approved_draft_and_scope(setup):
     path.write_text('---\ntitle: Guide\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nplaybook_key: guide\nversion: 1\npublished_at: 2020-01-01\n---\nInstructions')
     index.index_note(load_note(path, vault))
     service = FirmBrainService(index)
-    assert service.get_playbook(caller, 'guide') == {'key': 'guide', 'title': 'Guide', 'body': 'Instructions', 'version': '1', 'published_at': '2020-01-01'}
+    result = service.get_playbook(caller, 'guide')
+    assert {k: result[k] for k in ('key', 'title', 'body', 'version', 'published_at', 'status')} == {'key': 'guide', 'title': 'Guide', 'body': 'Instructions', 'version': '1', 'published_at': '2020-01-01', 'status': 'published'}
+    assert result['citation']['note_id'] == 'play'
     with pytest.raises(NotFoundError):
         service.get_playbook(replace(caller, zones=['other']), 'guide')
     path.write_text(path.read_text().replace('approval_status: approved', 'approval_status: draft'))
@@ -77,13 +79,13 @@ def test_proposals_are_durable_locked_and_do_not_touch_vault(setup, tmp_path):
     from kognos.index import SqliteIndex
     db = tmp_path / 'proposals.sqlite'
     index = SqliteIndex(db)
-    service = FirmBrainService(index)
+    service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'ALLOW'})
     before = {p: p.read_bytes() for p in vault.rglob('*.md')}
-    proposal = service.propose(caller, 'working', {'text': 'hello'})
+    proposal = service.propose(caller, 'working', {'text': 'hello', 'run_id': 'run-1'})
     index.close()
     index = SqliteIndex(db)
     row = index.conn.execute('SELECT * FROM proposals WHERE proposal_id=?', (proposal['proposalId'],)).fetchone()
-    assert json.loads(row['payload']) == {'text': 'hello'}
+    assert json.loads(row['payload'])['run_id'] == 'run-1'
     service = FirmBrainService(index)
     with pytest.raises(ProposeLockedError):
         service.propose(replace(caller, propose_locked=True), 'working', {'x': 1})

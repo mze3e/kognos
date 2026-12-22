@@ -48,3 +48,6 @@ __all__ += ["OntologyPack", "EntityType", "PropertyShape", "RelationType", "Shac
             "ValidationReport", "ValidationViolation", "load_ontology_pack", "register_ontology_pack",
             "validate_entity", "validate_relation", "validate_note", "EntityRegistry", "Resolution",
             "normalize_name", "ReviewQueue", "IngestionMode", "IngestionPipeline", "IngestionResult"]
+
+from .writeback import GateDecision, KognitaGate
+__all__ += ["GateDecision", "KognitaGate"]

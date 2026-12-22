@@ -283,7 +283,12 @@ class PostgresAgeIndexBackend:
 
     def list_signals(self, after_id=0, limit=50):
         rows = self._execute("SELECT id,event_type,payload,created_at FROM kognos_signals WHERE graph_name = %s AND id > %s ORDER BY id LIMIT %s", (self.graph_name, after_id, limit)).fetchall()
-        return [dict(id=row[0], event_type=row[1], payload=json.loads(row[2]) if isinstance(row[2], str) else row[2], created_at=_iso_out(row[3])) for row in rows]
+        from kognos.signals import unpack_signal
+        return [unpack_signal(dict(id=row[0], event_type=row[1], payload=json.loads(row[2]) if isinstance(row[2], str) else row[2], created_at=_iso_out(row[3]))) for row in rows]
+
+    def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
+        from kognos.signals import emit_signal
+        return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     def record_signal(self, event_type, payload):
         try:
