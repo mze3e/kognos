@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import hashlib
+import time
 import math
 import re
 import sqlite3
@@ -10,8 +12,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Protocol
 
+from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
-from .vault import _instant, load_vault
+from .vault import _instant, load_note, vault_paths, extract_links
+
+PARSER_VERSION = "2"
 
 
 def check_fts5_available() -> bool:
@@ -24,17 +29,26 @@ def check_fts5_available() -> bool:
 
 
 class IndexBackend(Protocol):
+    embedding_provider: EmbeddingProvider | None
+    conn: sqlite3.Connection
+    db_path: str
+    def validate_embedding_provider(self) -> None: ...
     def index_note(self, note: VaultNote, embedding: Sequence[float] | None = None) -> None: ...
     def remove_note(self, note_id: str) -> bool: ...
     def search_text(self, query: str, *, limit: int = 10, filters: CatalogFilter | None = None) -> list[SearchHit]: ...
     def search_vector(self, query_vector: Sequence[float], *, limit: int = 10, filters: CatalogFilter | None = None) -> list[SearchHit]: ...
     def filter_catalog(self, filters: CatalogFilter | None = None, *, limit: int = 100) -> list[dict]: ...
-    def neighbours(self, note_id: str, *, max_hops: int = 2, relation: str | None = None, direction: str = "out") -> list[NeighbourHit]: ...
+    def neighbours(self, note_id: str, *, max_hops: int = 2, relation: str | None = None, direction: str = "out", filters: CatalogFilter | None = None) -> list[NeighbourHit]: ...
     def rebuild_from_vault(self, vault_root: Path | str) -> int: ...
+    def sync_vault(self, vault_root: Path | str) -> dict: ...
 
 
 class SqliteIndex:
-    def __init__(self, db_path: Path | str = ":memory:"):
+    def __init__(self, db_path: Path | str = ":memory:", *, embedding_provider: EmbeddingProvider | None = None, vectorize: bool = False, remote_max_classification: str | None = None):
+        self.embedding_provider = embedding_provider or (HashEmbeddingProvider() if vectorize else None)
+        self.remote_max_classification = remote_max_classification
+        if remote_max_classification is not None:
+            classification_at_most(remote_max_classification, remote_max_classification)
         self.db_path = str(db_path)
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
@@ -47,16 +61,33 @@ class SqliteIndex:
         CREATE INDEX IF NOT EXISTS edges_source ON edges(source_id);
         CREATE INDEX IF NOT EXISTS edges_target ON edges(target_id);
         CREATE TABLE IF NOT EXISTS vectors (note_id TEXT, anchor TEXT, embedding_json TEXT, norm REAL);
+        CREATE TABLE IF NOT EXISTS file_metadata (note_id TEXT PRIMARY KEY, mtime_ns INTEGER, size INTEGER, file_hash TEXT);
         CREATE TABLE IF NOT EXISTS metadata (key TEXT PRIMARY KEY, value TEXT);
+        CREATE INDEX IF NOT EXISTS zones_note ON note_zones(note_id);
+        CREATE INDEX IF NOT EXISTS sections_note ON sections(note_id);
+        CREATE INDEX IF NOT EXISTS vectors_note ON vectors(note_id);
+        CREATE TABLE IF NOT EXISTS fts_rows (note_id TEXT, fts_rowid INTEGER);
+        CREATE INDEX IF NOT EXISTS fts_rows_note ON fts_rows(note_id);
         CREATE TABLE IF NOT EXISTS proposals (proposal_id TEXT PRIMARY KEY, caller_id TEXT, kind TEXT, payload TEXT, created_at TEXT);
         """)
+        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(edges)")}
+        if "classification" not in columns:
+            self.conn.execute("ALTER TABLE edges ADD COLUMN classification TEXT")
+            # Old edges have no trustworthy section classification.
+            self.conn.execute("DELETE FROM edges")
+            self.conn.execute("DELETE FROM metadata WHERE key='parser_version'")
+        if not self.conn.execute("SELECT 1 FROM fts_rows LIMIT 1").fetchone():
+            self.conn.execute("INSERT INTO fts_rows SELECT note_id, rowid FROM notes_fts")
+        self.conn.commit()
 
     def close(self) -> None:
         self.conn.close()
 
     def _remove(self, note_id: str) -> bool:
         exists = self.conn.execute("DELETE FROM notes WHERE note_id=?", (note_id,)).rowcount > 0
-        for table, column in (("note_zones", "note_id"), ("sections", "note_id"), ("notes_fts", "note_id"), ("edges", "source_id"), ("vectors", "note_id")):
+        self.conn.execute("DELETE FROM notes_fts WHERE rowid IN (SELECT fts_rowid FROM fts_rows WHERE note_id=?)", (note_id,))
+        self.conn.execute("DELETE FROM fts_rows WHERE note_id=?", (note_id,))
+        for table, column in (("note_zones", "note_id"), ("sections", "note_id"), ("edges", "source_id"), ("vectors", "note_id"), ("file_metadata", "note_id")):
             self.conn.execute(f"DELETE FROM {table} WHERE {column}=?", (note_id,))
         return exists
 
@@ -70,32 +101,142 @@ class SqliteIndex:
         now = datetime.now(timezone.utc).isoformat()
         self.conn.execute("INSERT INTO notes VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (note.note_id, str(note.path), f.title or note.note_id, f.ontology_class, f.collection, f.classification, f.owner, f.source_ref, f.approval_status, f.retention_date, f.supersedes, note.content_hash, f.valid_from, f.valid_to, f.recorded_at, f.recorded_until, f.playbook_key, f.version, f.published_at, note.body, note.raw_text, now))
         self.conn.executemany("INSERT INTO note_zones VALUES (?,?)", [(note.note_id, zone) for zone in f.zones])
-        for section in note.sections:
+        embeddings = {}
+        if embedding is None and self.embedding_provider:
+            local = getattr(self.embedding_provider, "is_local", False) is True
+            allowed = [(i, section) for i, section in enumerate(note.sections)
+                       if (section.heading.strip() or section.body.strip()) and (local or (f.approval_status not in ("draft", "withdrawn")
+                       and self.remote_max_classification is not None
+                       and classification_at_most(section.classification, self.remote_max_classification)))]
+            if allowed:
+                values = self.embedding_provider.embed_texts([(section.heading + "\n" + section.body).strip() for _, section in allowed])
+                if len(values) != len(allowed):
+                    raise ValueError("Embedding provider returned invalid count")
+                embeddings = {i: self._validate_vector(v, self.embedding_provider.dimensions) for (i, _), v in zip(allowed, values)}
+        for section_index, section in enumerate(note.sections):
             self.conn.execute("INSERT INTO sections VALUES (?,?,?,?,?,?)", (note.note_id, section.anchor, section.heading, section.level, section.classification, section.body))
-            self.conn.execute("INSERT INTO notes_fts VALUES (?,?,?,?,?)", (note.note_id, section.anchor, f.title or note.note_id, f.collection, section.body))
-            if embedding is not None:
-                vector = [float(x) for x in embedding]
+            cur = self.conn.execute("INSERT INTO notes_fts VALUES (?,?,?,?,?)", (note.note_id, section.anchor, f.title or note.note_id, f.collection, section.heading + " " + section.body))
+            self.conn.execute("INSERT INTO fts_rows VALUES (?,?)", (note.note_id, cur.lastrowid))
+            section_embedding = embedding if embedding is not None else embeddings.get(section_index)
+            if section_embedding is not None:
+                vector = self._validate_vector(section_embedding, self.embedding_provider.dimensions if self.embedding_provider else None)
                 self.conn.execute("INSERT INTO vectors VALUES (?,?,?,?)", (note.note_id, section.anchor, json.dumps(vector), math.sqrt(sum(x*x for x in vector))))
-        self.conn.executemany("INSERT INTO edges VALUES (?,?,?)", [(link.source_id, link.target, link.relation) for link in note.links])
+            links = extract_links(section.body, note.note_id)
+            self.conn.executemany("INSERT INTO edges (source_id,target_id,relation,classification) VALUES (?,?,?,?)", [(link.source_id, link.target, link.relation, section.classification) for link in links])
+        if f.supersedes:
+            link = extract_links("", note.note_id, f.supersedes)[0]
+            self.conn.execute("INSERT INTO edges (source_id,target_id,relation,classification) VALUES (?,?,?,?)", (link.source_id, link.target, link.relation, f.classification))
         self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('last_indexed_at',?)", (now,))
 
     def index_note(self, note: VaultNote, embedding: Sequence[float] | None = None) -> None:
         with self.conn:
             self._index(note, embedding)
+            if self.embedding_provider:
+                self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))
 
-    def rebuild_from_vault(self, vault_root: Path | str) -> int:
-        root = Path(vault_root)
+    @staticmethod
+    def _validate_vector(vector, dimensions=None):
+        values = [float(x) for x in vector]
+        if not values or (dimensions is not None and len(values) != dimensions) or not all(math.isfinite(x) for x in values):
+            raise ValueError("Invalid vector dimensions or non-finite values")
+        return values
+
+    def _embedding_signature(self):
+        provider = self.embedding_provider
+        return json.dumps([provider.model_name, provider.dimensions])
+
+    def validate_embedding_provider(self):
+        if not self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
+            return
+        row = self.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
+        if not row or not self.embedding_provider or row[0] != self._embedding_signature():
+            raise ValueError("Stored vectors require the matching embedding provider and dimensions")
+
+    def rebuild_from_vault(self, vault_root: Path | str, *, drop_vectors: bool = False) -> int:
+        if self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone() and not drop_vectors:
+            self.validate_embedding_provider()
+        root = Path(vault_root).resolve()
         if not root.is_dir():
             raise ValueError("Vault root must be an existing directory")
-        notes = load_vault(root)
         with self.conn:
-            for table in ("notes", "note_zones", "sections", "notes_fts", "edges", "vectors"):
+            for table in ("notes", "note_zones", "sections", "notes_fts", "fts_rows", "edges", "vectors", "file_metadata"):
                 self.conn.execute(f"DELETE FROM {table}")
-            for note in notes:
-                self._index(note)
-            self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('vault_root',?)", (str(root.resolve()),))
-            self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('last_indexed_at',?)", (datetime.now(timezone.utc).isoformat(),))
-        return len(notes)
+            self.conn.execute("DELETE FROM metadata WHERE key IN ('last_sync_summary', 'embedding_model', 'hash_dimensions', 'parser_version', 'vault_root')")
+        summary = self.sync_vault(root)
+        if summary["failed"]:
+            raise ValueError(f"Rebuild failed for {len(summary['failed'])} file(s)")
+        return summary["added"]
+
+    def _record_file(self, note_id, stat, data):
+        self.conn.execute("INSERT OR REPLACE INTO file_metadata VALUES (?,?,?,?)", (note_id, stat.st_mtime_ns, len(data), hashlib.sha256(data).hexdigest()))
+
+    def sync_vault(self, vault_root: Path | str) -> dict:
+        root = Path(vault_root).resolve()
+        if not root.is_dir():
+            raise ValueError("Vault root must be an existing directory")
+        previous_root = self.conn.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
+        if previous_root and previous_root[0] != str(root):
+            raise ValueError("Index belongs to a different vault; rebuild it first")
+        start = time.perf_counter()
+        model_row = self.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
+        if model_row and not self.embedding_provider and self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
+            raise ValueError("This index uses embeddings; configure the same provider or rebuild")
+        has_vectors = bool(self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone())
+        if self.embedding_provider and has_vectors and not model_row:
+            raise ValueError("Stored vectors have no embedding signature; rebuild explicitly before enabling a provider")
+        reembed = bool(self.embedding_provider and ((model_row and model_row[0] != self._embedding_signature()) or (not model_row and not has_vectors)))
+        version = self.conn.execute("SELECT value FROM metadata WHERE key='parser_version'").fetchone()
+        reparse = not version or version[0] != PARSER_VERSION
+        paths = {p.relative_to(root).with_suffix("").as_posix(): p for p in vault_paths(root)}
+        existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
+        summary = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0, "failed": []}
+        with self.conn:
+            for note_id in sorted(existing.keys() - paths.keys()):
+                self._remove(note_id)
+                summary["removed"] += 1
+            for note_id, path in paths.items():
+                old = existing.get(note_id)
+                try:
+                    data = path.read_bytes()
+                    stat = path.stat()
+                    digest = hashlib.sha256(data).hexdigest()
+                    # Notes inserted by callers lack file metadata. Compare their original bytes.
+                    if old and not old["file_hash"]:
+                        raw = self.conn.execute("SELECT raw_text FROM notes WHERE note_id=?", (note_id,)).fetchone()[0]
+                        old["file_hash"] = hashlib.sha256(raw.encode()).hexdigest()
+                    if old and old["file_hash"] == digest and not reembed and not reparse:
+                        summary["unchanged"] += 1
+                        self._record_file(note_id, stat, data)
+                        continue
+                    note = load_note(path, root, data=data)
+                    preserved = []
+                    if old and old["file_hash"] == digest and not self.embedding_provider and not model_row:
+                        preserved = [tuple(row) for row in self.conn.execute("SELECT note_id, anchor, embedding_json, norm FROM vectors WHERE note_id=?", (note_id,))]
+                    self.conn.execute("SAVEPOINT index_file")
+                    try:
+                        self._index(note)
+                        anchors = {section.anchor for section in note.sections}
+                        self.conn.executemany("INSERT INTO vectors VALUES (?,?,?,?)", [row for row in preserved if row[1] in anchors])
+                        self._record_file(note_id, stat, data)
+                        self.conn.execute("RELEASE index_file")
+                    except Exception:
+                        self.conn.execute("ROLLBACK TO index_file")
+                        self.conn.execute("RELEASE index_file")
+                        raise
+                    summary["updated" if old else "added"] += 1
+                except Exception as exc:
+                    self._remove(note_id)
+                    summary["failed"].append({"path": path.relative_to(root).as_posix(), "error": str(exc)})
+            summary["duration_ms"] = round((time.perf_counter() - start) * 1000, 3)
+            if self.embedding_provider:
+                self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))
+                if isinstance(self.embedding_provider, HashEmbeddingProvider):
+                    self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('hash_dimensions',?)", (str(self.embedding_provider.dimensions),))
+            for key, value in (("vault_root", str(root)), ("parser_version", PARSER_VERSION), ("last_indexed_at", datetime.now(timezone.utc).isoformat()), ("last_sync_summary", json.dumps(summary))):
+                self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))
+        return summary
+
+    incremental_index = sync_vault
 
     def filter_catalog(self, filters: CatalogFilter | None = None, *, limit: int = 100) -> list[dict]:
         f = filters or CatalogFilter()
@@ -123,7 +264,9 @@ class SqliteIndex:
 
     def _eligible_sections(self, filters: CatalogFilter | None) -> dict[tuple[str, str], tuple[dict, dict]]:
         f = filters or CatalogFilter()
-        records = {r["note_id"]: r for r in self.filter_catalog(f, limit=2**31-1)}
+        records = getattr(f, "_catalog_snapshot", None)
+        if records is None:
+            records = {r["note_id"]: r for r in self.filter_catalog(f, limit=2**31-1)}
         result = {}
         for row in self.conn.execute("SELECT * FROM sections"):
             section = dict(row)
@@ -137,20 +280,24 @@ class SqliteIndex:
         if not tokens or limit <= 0: return []
         eligible = self._eligible_sections(filters)
         if not eligible: return []
-        # Restrict FTS rows in SQL before ordering and limiting by BM25.
-        pairs = list(eligible)
-        values = ",".join("(?,?)" for _ in pairs)
-        params = [v for pair in pairs for v in pair]
         expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
-        sql = f"WITH permitted(note_id, anchor) AS (VALUES {values}) SELECT notes_fts.note_id, notes_fts.anchor, bm25(notes_fts) AS rank FROM notes_fts JOIN permitted ON notes_fts.note_id=permitted.note_id AND notes_fts.anchor=permitted.anchor WHERE notes_fts MATCH ? ORDER BY rank LIMIT ?"
+        sql = "SELECT notes_fts.note_id, notes_fts.anchor, bm25(notes_fts) AS rank FROM notes_fts WHERE notes_fts MATCH ? ORDER BY rank, notes_fts.note_id, notes_fts.anchor"
         hits = []
-        for row in self.conn.execute(sql, [*params, expression, limit]):
-            n, s = eligible[(row[0], row[1])]
+        for row in self.conn.execute(sql, (expression,)):
+            pair = eligible.get((row[0], row[1]))
+            if not pair: continue
+            n, s = pair
             hits.append(SearchHit(n["note_id"], n["path"], s["anchor"], n["title"], s["classification"], n["content_hash"], s["body"], -row[2]))
+            if len(hits) >= limit: break
         return hits
 
-    def search_vector(self, query_vector: Sequence[float], *, limit: int = 10, filters: CatalogFilter | None = None) -> list[SearchHit]:
-        vector = [float(x) for x in query_vector]
+    def search_vector(self, query_vector: Sequence[float], *, limit: int = 10, filters: CatalogFilter | None = None, min_score: float = 0.0) -> list[SearchHit]:
+        if not math.isfinite(min_score): raise ValueError("Invalid minimum score")
+        dimensions = self.embedding_provider.dimensions if self.embedding_provider else None
+        if dimensions is None:
+            row = self.conn.execute("SELECT embedding_json FROM vectors LIMIT 1").fetchone()
+            dimensions = len(json.loads(row[0])) if row else None
+        vector = self._validate_vector(query_vector, dimensions)
         norm = math.sqrt(sum(x*x for x in vector))
         if not norm or limit <= 0: return []
         eligible = self._eligible_sections(filters)
@@ -159,18 +306,27 @@ class SqliteIndex:
             pair = eligible.get((row["note_id"], row["anchor"]))
             if not pair: continue
             v = json.loads(row["embedding_json"])
-            if len(v) != len(vector) or not row["norm"]: continue
+            if len(v) != len(vector): raise ValueError("Vector dimension mismatch")
+            if not row["norm"]: continue
             n, s = pair
             score = sum(a*b for a, b in zip(vector, v)) / (norm * row["norm"])
-            hits.append(SearchHit(n["note_id"], n["path"], s["anchor"], n["title"], s["classification"], n["content_hash"], s["body"], score))
+            if score > max(0.0, min_score):
+                hits.append(SearchHit(n["note_id"], n["path"], s["anchor"], n["title"], s["classification"], n["content_hash"], s["body"], score))
         return sorted(hits, key=lambda h: (-h.score, h.note_id, h.anchor))[:limit]
 
-    def neighbours(self, note_id: str, *, max_hops: int = 2, relation: str | None = None, direction: str = "out") -> list[NeighbourHit]:
+    def neighbours(self, note_id: str, *, max_hops: int = 2, relation: str | None = None, direction: str = "out", filters: CatalogFilter | None = None) -> list[NeighbourHit]:
         if max_hops < 1 or direction not in ("out", "in", "both"):
             raise ValueError("Invalid traversal parameters")
+        f = filters or CatalogFilter()
+        snapshot = getattr(f, "_catalog_snapshot", None)
+        visible = set(snapshot) if snapshot is not None else ({r["note_id"] for r in self.filter_catalog(f, limit=2**31-1)} if filters else None)
+        permitted = [r for r in self.conn.execute("SELECT * FROM edges") if r["classification"] and classification_at_most(r["classification"], f.max_classification) and (visible is None or (r["source_id"] in visible and r["target_id"] in visible))]
+        self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS visible_edges (source_id TEXT, target_id TEXT, relation TEXT)")
+        self.conn.execute("DELETE FROM visible_edges")
+        self.conn.executemany("INSERT INTO visible_edges VALUES (?,?,?)", [(r["source_id"], r["target_id"], r["relation"]) for r in permitted])
         arcs = []
-        if direction in ("out", "both"): arcs.append("SELECT source_id AS src, target_id AS dst, relation FROM edges")
-        if direction in ("in", "both"): arcs.append("SELECT target_id AS src, source_id AS dst, relation FROM edges")
+        if direction in ("out", "both"): arcs.append("SELECT source_id AS src, target_id AS dst, relation FROM visible_edges")
+        if direction in ("in", "both"): arcs.append("SELECT target_id AS src, source_id AS dst, relation FROM visible_edges")
         sql = f"""WITH RECURSIVE arcs AS ({' UNION '.join(arcs)}), walk(node, source, rel, hops, path) AS (
           SELECT dst, src, relation, 1, json_array(?, dst) FROM arcs WHERE src=? AND (? IS NULL OR relation=?) AND dst!=?
           UNION ALL

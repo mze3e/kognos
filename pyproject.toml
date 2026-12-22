@@ -36,6 +36,8 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+openai = ["openai>=1"]
+local-embeddings = ["sentence-transformers>=3"]
 dev = [
     "pytest>=8.0.0",
 ]
