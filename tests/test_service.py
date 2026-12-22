@@ -81,7 +81,7 @@ def test_proposals_are_durable_locked_and_do_not_touch_vault(setup, tmp_path):
     index = SqliteIndex(db)
     service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
     before = {p: p.read_bytes() for p in vault.rglob('*.md')}
-    proposal = service.propose(caller, 'working', {'text': 'hello', 'run_id': 'run-1'})
+    proposal = service.propose(caller, 'working', {'text': 'hello', 'run_id': 'run-1', 'expires_at': '2099-01-01'})
     index.close()
     index = SqliteIndex(db)
     row = index.conn.execute('SELECT * FROM proposals WHERE proposal_id=?', (proposal['proposalId'],)).fetchone()

@@ -29,8 +29,8 @@ def validate_tier(tier: str, payload: dict, submitted_by: str) -> None:
                 raise ValueError("Invalid expiry")
             if _instant(payload["expires_at"]) <= datetime.now(timezone.utc):
                 raise ValueError("Working memory has expired")
-        if not (payload.get("expires_at") or isinstance(payload.get("run_id"), str) and payload["run_id"].strip()):
-            raise ValueError("Working memory requires expires_at or run_id")
+        if not (isinstance(payload.get("expires_at"), str) and payload["expires_at"].strip()):
+            raise ValueError("Working memory requires expires_at")
     elif tier == "relationship":
         if not isinstance(payload.get("verifier"), str) or not payload["verifier"].strip() or payload["verifier"].strip() == submitted_by.strip():
             raise ValueError("Independent verification required")
@@ -71,21 +71,25 @@ def decide(gate, *, action, caller, resource, tier, payload):
         raise PermissionError("Kognita did not authorize write-back")
     if any(not isinstance(decision.get(key), str) or not decision[key].strip() for key in ("decision_id", "evidence_id")):
         raise PermissionError("Kognita decision and evidence IDs are required")
-    return {key: decision.get(key) for key in ("outcome", "decision_id", "evidence_id", "approval_id", "reason")}
+    result = {key: decision.get(key) for key in ("outcome", "decision_id", "evidence_id", "approval_id", "reason")}
+    if isinstance(decision.get("knowledge_lead_approval"), str) and decision["knowledge_lead_approval"].strip():
+        result["knowledge_lead_approval"] = decision["knowledge_lead_approval"].strip()
+    return result
 
 
 
 def end_times(note, valid_to, recorded_until):
     from datetime import datetime, timezone
     from .vault import _instant
-    now = datetime.now(timezone.utc).isoformat()
-    valid_to = str(valid_to or now)
-    recorded_until = str(recorded_until or max(_instant(valid_to), _instant(now)).isoformat())
-    if note.get("recorded_until") and _instant(note["recorded_until"]) <= _instant(now):
+    now = datetime.now(timezone.utc)
+    now_text = now.isoformat()
+    valid_to = str(valid_to or now_text)
+    recorded_until = str(recorded_until or now_text)
+    if note.get("recorded_until") and _instant(note["recorded_until"]) <= now:
         raise ValueError("Note is already closed")
     if note.get("valid_to") and _instant(valid_to) > _instant(note["valid_to"]):
         raise ValueError("Cannot extend planned validity")
-    if _instant(recorded_until) < _instant(now):
+    if _instant(recorded_until) < now:
         raise ValueError("Cannot backdate recorded history")
     if note.get("valid_from") and _instant(valid_to) < _instant(note["valid_from"]):
         raise ValueError("valid_to precedes valid_from")

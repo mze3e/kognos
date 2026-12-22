@@ -36,8 +36,21 @@ class PostgresAgeIndexBackend:
         self.remote_max_classification = None
         self._ledger_error = None
         if hasattr(self.conn, "execute"):
+            self._prepare_session()
+
+    def _prepare_session(self):
+        try:
             self._execute("LOAD 'age'")
-            self._execute('SET search_path = ag_catalog, "$user", public')
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+        self._execute('SET search_path = public, ag_catalog')
+        try:
+            self.conn.commit()
+        except Exception:
+            pass
 
     def _execute(self, sql, params=()):
         return self.conn.execute(sql, params)
@@ -53,8 +66,7 @@ class PostgresAgeIndexBackend:
             (json.dumps(params or {}),))
 
     def ensure_schema(self):
-        self._execute("LOAD 'age'")
-        self._execute('SET search_path = ag_catalog, "$user", public')
+        self._prepare_session()
         for sql in (
             "CREATE EXTENSION IF NOT EXISTS vector",
             "CREATE EXTENSION IF NOT EXISTS age",
@@ -99,6 +111,7 @@ class PostgresAgeIndexBackend:
             self._commit()
         except Exception:
             self.conn.rollback()
+            self._prepare_session()
             raise
 
     def _index_note(self, note, vectors=None, *, embedding=None, model_signature=None):
@@ -184,7 +197,9 @@ class PostgresAgeIndexBackend:
             if closure and (_instant(f.as_of_recorded) if f.as_of_recorded else now) >= _instant(closure['recorded_until']):
                 if not d['valid_to'] or _instant(closure['valid_to']) < _instant(d['valid_to']): d['valid_to'] = closure['valid_to']
             from ..vault import parse_front_matter
-            expiry = parse_front_matter(d['raw_text'])[0].get('expires_at')
+            extra = parse_front_matter(d['raw_text'])[0]
+            expiry = extra.get('expires_at')
+            if extra.get('run_id') and not expiry: continue
             if expiry and _instant(expiry) <= now: continue
             if any((d[start] and _instant(d[start]) > point) or (d[end] and point >= _instant(d[end])) for start,end,point in [('valid_from','valid_to',_instant(f.as_of_valid) if f.as_of_valid else now),('recorded_at','recorded_until',_instant(f.as_of_recorded) if f.as_of_recorded else now)]): continue
             result.append(d)
@@ -276,6 +291,8 @@ class PostgresAgeIndexBackend:
         self._cypher('MATCH (n:Note) DETACH DELETE n RETURN count(*)')
         for note in notes: self._index_note(note)
         self.sync_end_records(records)
+        for event in records:
+            self._emit_closure_signal(event)
         self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s)", (self.graph_name, 'vault_root', str(root)))
         return len(notes)
 
@@ -335,10 +352,26 @@ class PostgresAgeIndexBackend:
     def _validated_ledger(self, root):
         try:
             records = read_end_records(root)
+            for event in records:
+                existing = self.get_end_record(event['note_id'])
+                if existing and existing != event:
+                    raise ValueError('Conflicting end records')
         except Exception as exc:
             self._ledger_error = str(exc)
+            try:
+                self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name, 'ledger_error', str(exc)))
+                self._commit()
+            except Exception:
+                self.conn.rollback()
+                self._prepare_session()
             raise ValueError('Invalid closure ledger') from exc
         self._ledger_error = None
+        try:
+            self._execute("DELETE FROM kognos_meta WHERE graph_name=%s AND key=%s", (self.graph_name, 'ledger_error'))
+            self._commit()
+        except Exception:
+            self.conn.rollback()
+            self._prepare_session()
         return records
 
     def get_vault_root(self):
@@ -379,7 +412,7 @@ class PostgresAgeIndexBackend:
             self.validate_embedding_provider()
         except ValueError:
             result['status'] = 'degraded'
-        if self._ledger_error or (summary and summary.get('failed')): result['status'] = 'degraded'
+        if self._ledger_error or meta.get('ledger_error') or (summary and summary.get('failed')): result['status'] = 'degraded'
         result.update(fts5_available=False, last_indexed_at=meta.get('last_indexed_at'), backend_name='postgres', last_sync_summary={k: len(v) if isinstance(v, list) else v for k, v in summary.items()} if summary else None)
         return result
 
@@ -392,7 +425,11 @@ class PostgresAgeIndexBackend:
             meta = dict(self._execute("SELECT key,value FROM kognos_meta WHERE graph_name = %s", (self.graph_name,)).fetchall())
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
+            known = {row[0] for row in self._execute("SELECT note_id FROM kognos_end_records WHERE graph_name=%s", (self.graph_name,)).fetchall()}
             self.sync_end_records(records)
+            for event in records:
+                if event['note_id'] not in known:
+                    self._emit_closure_signal(event)
             existing = {r[0]: r[1] for r in self._execute("SELECT note_id,content_hash FROM kognos_notes WHERE graph_name = %s", (self.graph_name,)).fetchall()}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
             summary = dict(added=0, updated=0, removed=0, unchanged=0, failed=[])
@@ -413,7 +450,18 @@ class PostgresAgeIndexBackend:
             return summary
         except Exception:
             self.conn.rollback()
+            self._prepare_session()
             raise
+
+    def _emit_closure_signal(self, event):
+        for row in self.list_signals(0, 2**31-1):
+            payload = row.get('payload') if isinstance(row.get('payload'), dict) else {}
+            if row.get('event_type') in ('ended', 'superseded') and payload.get('note_id') == event['note_id']:
+                return
+        envelope = {k: event.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
+        if not envelope.get('occurred_at'):
+            envelope['occurred_at'] = event.get('recorded_until')
+        self._execute("INSERT INTO kognos_signals (graph_name,event_type,payload,created_at) VALUES (%s,%s,%s,%s)", (self.graph_name, 'superseded' if event.get('superseding_note_id') else 'ended', json.dumps({'_kognos_signal': envelope, 'data': event}), datetime.now(timezone.utc).isoformat()))
 
     incremental_index = sync_vault
 

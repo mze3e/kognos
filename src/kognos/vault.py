@@ -48,8 +48,30 @@ def _scalar(value: str):
     return value
 
 
+_UNSAFE_BREAKS = {"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+
+
+def dump_front_matter_value(value) -> str:
+    """Serialize a front-matter value without raw Unicode line breaks."""
+    import json
+    dumped = json.dumps(value, ensure_ascii=False)
+    for raw, escaped in _UNSAFE_BREAKS.items():
+        dumped = dumped.replace(raw, escaped)
+    return dumped
+
+
+def _front_matter_lines(text: str) -> list[str]:
+    if text == "":
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1] != "":
+        lines.append(parts[-1])
+    return lines
+
+
 def parse_front_matter(text: str) -> tuple[dict, str]:
-    lines = text.splitlines(keepends=True)
+    lines = _front_matter_lines(text)
     if not lines or lines[0].strip() != "---":
         return {}, text
     end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
@@ -173,6 +195,14 @@ def load_note(path: Path | str, vault_root: Path | str, *, data: bytes | None = 
                 _instant(value)
             except (ValueError, TypeError) as exc:
                 raise ValueError(f"Invalid {name}") from exc
+    expiry = fm.extra.get("expires_at")
+    if expiry is not None:
+        if not isinstance(expiry, str) or not expiry.strip():
+            raise ValueError("Invalid expires_at")
+        try:
+            fm.extra["expires_at"] = _instant(expiry).isoformat()
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Invalid expires_at") from exc
     classification_rank(fm.classification)
     for override in fm.sections:
         classification_rank(override.classification)

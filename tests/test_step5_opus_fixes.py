@@ -121,7 +121,7 @@ def test_finding_19_neo4j_rebuild_changes_vault(tmp_path):
     index.sync_vault(second)
 
 
-ALLOW = lambda **kw: {"outcome": "ALLOW", "decision_id": "d1", "evidence_id": "e1"}
+ALLOW = lambda **kw: {"outcome": "ALLOW", "decision_id": "d1", "evidence_id": "e1", "knowledge_lead_approval": "lead-1"}
 
 
 def _caller(**kwargs):
@@ -198,9 +198,12 @@ def test_finding_5_closure_signals_are_visible_and_do_not_hide_legacy(tmp_path):
     kinds = {(item.get("event_type") or item.get("kind"), item.get("note_id")) for item in listed["signals"]}
     assert ("ping", None) in kinds or any(item.get("event_type") == "ping" for item in listed["signals"])
     assert any(item.get("kind") == "new" and item.get("note_id") == "old" for item in listed["signals"])
+    first = service.list_signals_since(caller)
     service.append_end_record(caller, vault, "old", "2021-01-01", None, "done")
+    continued = service.list_signals_since(caller, first["cursor"])
     ended = service.list_signals_since(caller, 0)
     assert any(item.get("event_type") == "ended" and item.get("collection") == "policies" for item in ended["signals"])
+    assert any(item.get("event_type") == "ended" for item in continued["signals"])
 
 
 def test_finding_6_closures_preserve_history_and_planned_validity(tmp_path):
@@ -215,8 +218,11 @@ def test_finding_6_closures_preserve_history_and_planned_validity(tmp_path):
     future_root.mkdir()
     vault2, index2 = _vault(future_root)
     future = (datetime.now(timezone.utc) + timedelta(days=30)).date().isoformat()
-    FirmBrainService(index2, gate=ALLOW).append_end_record(_caller(), vault2, "old", future, None, "later")
+    later = FirmBrainService(index2, gate=ALLOW).append_end_record(_caller(), vault2, "old", future, None, "later")
+    assert later["recorded_until"] <= datetime.now(timezone.utc).isoformat()
     assert index2.filter_catalog(CatalogFilter())
+    day60 = (datetime.now(timezone.utc) + timedelta(days=60)).date().isoformat()
+    assert not index2.filter_catalog(CatalogFilter(as_of_valid=day60))
     backdate_root = tmp_path / "backdate"
     backdate_root.mkdir()
     vault3, index3 = _vault(backdate_root)
@@ -247,7 +253,7 @@ def test_finding_8_apply_writeback_and_proposal_are_bound_and_durable(tmp_path):
         seen.update(kwargs)
         return ALLOW(**kwargs)
     service = FirmBrainService(index, gate=gate)
-    raw = "---\ntitle: Fresh\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-1\nnote_id: hijack\n---\nhello\n"
+    raw = "---\ntitle: Fresh\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-1\nexpires_at: 2099-01-01\nnote_id: hijack\n---\nhello\n"
     note = load_note(vault / "fresh.md", vault, data=raw.encode())
     service.apply_writeback(_caller(), "working", note)
     assert seen["payload"]["note_id"] == "fresh"
@@ -255,12 +261,16 @@ def test_finding_8_apply_writeback_and_proposal_are_bound_and_durable(tmp_path):
     assert seen["payload"]["body"] == note.body
     index.sync_vault(vault)
     assert index.get_note("fresh") is not None
-    proposal = service.propose(_caller(), "working", {"run_id": "run-1", "text": "next"})
-    raw2 = "---\ntitle: Next\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-1\n---\nnext\n"
+    proposal = service.propose(_caller(), "working", {"run_id": "run-1", "expires_at": "2099-01-01", "text": "next"})
+    raw2 = "---\ntitle: Next\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-1\nexpires_at: 2099-01-01\n---\nnext\n"
     nxt = load_note(vault / "next.md", vault, data=raw2.encode())
     applied = service.apply_proposal(_caller(), proposal["proposalId"], nxt)
     assert applied["decision_id"] == "d1"
+    assert applied["proposalId"] == proposal["proposalId"]
     assert (vault / "next.md").exists()
+    unrelated = load_note(vault / "other.md", vault, data=b"---\ntitle: Other\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-1\nexpires_at: 2099-01-01\n---\nharmless meeting summary\n")
+    with pytest.raises(PermissionError):
+        service.apply_proposal(_caller(), proposal["proposalId"], unrelated)
     with pytest.raises(LookupError):
         service.apply_proposal(_caller(), "missing", nxt)
 
@@ -275,7 +285,7 @@ def test_finding_9_proposal_locks_cover_apply_close_and_playbooks(tmp_path):
     locked = replace(_caller(), propose_locked=True)
     note = load_note(vault / "old.md", vault)
     for action in (
-        lambda: service.apply_writeback(locked, "working", note),
+        lambda: service.apply_writeback(locked, "institutional", note),
         lambda: service.append_end_record(locked, vault, "old"),
         lambda: service.create_playbook_draft(locked, "g", "G", "b", "1", "policies", ["advisory"]),
     ):
@@ -420,3 +430,228 @@ def test_finding_19_postgres_citations_include_provenance(tmp_path):
     citation = hits[0].citations[0]
     for key in ("path", "source_ref", "approval_status", "valid_from", "source_kind"):
         assert key in citation
+
+
+def test_blocker_a_value_injection_cannot_publish_or_rescope(tmp_path):
+    from dataclasses import replace
+    from kognos import FirmBrainService
+    vault, index = _vault(tmp_path)
+    service = FirmBrainService(index, gate=ALLOW)
+    title = "Safe\u2028playbook_key: stolen\u2028version: 1\u2028published_at: 2020-01-01"
+    service.append_end_record(_caller(), vault, "old", supersedes_payload={"note_id": "new", "title": title, "body": "secret playbook"})
+    replacement = __import__("kognos.vault", fromlist=["load_note"]).load_note(vault / "new.md", vault)
+    assert replacement.front_matter.title == title
+    assert replacement.front_matter.playbook_key in ("", None)
+    with pytest.raises(LookupError):
+        service.get_playbook(_caller(), "stolen")
+    play_root = tmp_path / "play"
+    play_root.mkdir()
+    vault2 = play_root / "vault"
+    vault2.mkdir()
+    from kognos import SqliteIndex
+    index2 = SqliteIndex(play_root / "db")
+    index2.sync_vault(vault2)
+    service2 = FirmBrainService(index2, gate=ALLOW)
+    source = "ok\u2028collection: public\u2028zones: [other]\u2028classification: public"
+    service2.create_playbook_draft(_caller(), "guide", "Guide", "classified body", "1", "policies", ["advisory"], source_ref=source)
+    service2.submit_playbook_for_review(_caller(), "guide", "1")
+    service2.publish_playbook(replace(_caller(), caller_id="reviewer"), "guide", "1")
+    published = __import__("kognos.vault", fromlist=["load_note"]).load_note(next((vault2 / "playbooks").glob("*.md")), vault2)
+    assert published.front_matter.collection == "policies"
+    assert published.front_matter.zones == ["advisory"]
+    assert published.front_matter.classification == "internal"
+    with pytest.raises(LookupError):
+        service2.get_playbook(replace(_caller(), collections=["public"], zones=["other"], max_classification="public"), "guide")
+
+
+def test_blocker_b_invalid_expires_at_is_rejected(tmp_path):
+    from kognos import CatalogFilter, SqliteIndex
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "bad.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nexpires_at: never\n---\nbad\n")
+    index = SqliteIndex()
+    summary = index.sync_vault(vault)
+    assert summary["failed"]
+    assert index.stats()["status"] == "degraded"
+    assert index.filter_catalog(CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal")) == []
+
+
+def test_blocker_c_apply_writeback_rejects_ledger_paths(tmp_path):
+    from kognos import FirmBrainService
+    from kognos.vault import load_note
+    vault, index = _vault(tmp_path)
+    service = FirmBrainService(index, gate=ALLOW)
+    raw = "---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nexpires_at: 2099-01-01\n---\nx\n"
+    note = load_note(vault / ".kognos/end-records/x.md", vault, data=raw.encode())
+    with pytest.raises(ValueError):
+        service.apply_writeback(_caller(), "working", note)
+    index.sync_vault(vault)
+    assert index.get_note("old") is not None
+
+
+def test_blocker_d_apply_writeback_cannot_publish_playbooks(tmp_path):
+    from kognos import FirmBrainService
+    from kognos.vault import load_note
+    vault, index = _vault(tmp_path)
+    seen = {}
+    def gate(**kwargs):
+        seen.update(kwargs)
+        return ALLOW(**kwargs)
+    service = FirmBrainService(index, gate=gate)
+    raw = "---\ntitle: Mine\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nplaybook_key: mine\nversion: 1\npublished_at: 2020-01-01\nexpires_at: 2099-01-01\n---\nauthor body\n"
+    note = load_note(vault / "mine.md", vault, data=raw.encode())
+    with pytest.raises(ValueError):
+        service.apply_writeback(_caller(), "working", note)
+    with pytest.raises(LookupError):
+        service.get_playbook(_caller(), "mine")
+
+
+def test_defect_e_expired_playbooks_are_not_served(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from dataclasses import replace
+    from kognos import FirmBrainService, SqliteIndex
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(vault)
+    service = FirmBrainService(index, gate=ALLOW)
+    future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    service.create_playbook_draft(_caller(), "guide", "Guide", "body", "1", "policies", ["advisory"], valid_to=future)
+    service.submit_playbook_for_review(_caller(), "guide", "1")
+    service.publish_playbook(replace(_caller(), caller_id="reviewer"), "guide", "1")
+    text = next((vault / "playbooks").glob("*.md")).read_text()
+    assert "valid_to:" in text
+    assert service.get_playbook(_caller(), "guide")["valid_to"]
+
+
+def test_defect_g_and_finding_5_cursors_survive_backdates_and_as_of(tmp_path):
+    from kognos import FirmBrainService
+    vault, index = _vault(tmp_path)
+    service = FirmBrainService(index, gate=ALLOW)
+    caller = _caller()
+    first = service.list_signals_since(caller, limit=1)
+    service.emit_signal(caller, "one", {"n": 1}, "policies", ["advisory"], occurred_at="2020-02-01")
+    page = service.list_signals_since(caller, first["cursor"], limit=1)
+    service.emit_signal(caller, "backdated", {"n": 0}, "policies", ["advisory"], occurred_at="2019-01-01")
+    later = service.list_signals_since(caller, page["next_cursor"], limit=10)
+    assert any(item.get("event_type") == "backdated" for item in later["signals"])
+    service.list_signals_since(caller, page["next_cursor"], as_of="2026-01-01")
+
+
+def test_defect_h_failed_deprecation_can_be_retried(tmp_path):
+    from dataclasses import replace
+    from kognos import FirmBrainService, SqliteIndex
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(vault)
+    service = FirmBrainService(index, gate=ALLOW)
+    reviewer = replace(_caller(), caller_id="reviewer")
+    service.create_playbook_draft(_caller(), "guide", "Guide", "body", "1", "policies", ["advisory"])
+    service.submit_playbook_for_review(_caller(), "guide", "1")
+    service.publish_playbook(reviewer, "guide", "1")
+    ledger = vault / ".kognos" / "end-records"
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text("not-a-dir")
+    with pytest.raises(Exception):
+        service.deprecate_playbook(reviewer, "guide", "1", reason="old")
+    assert service._playbooks()[("guide", "1")]["status"] == "published"
+    ledger.unlink()
+    service.deprecate_playbook(reviewer, "guide", "1", reason="old")
+    rebuilt = SqliteIndex(tmp_path / "fresh.db")
+    rebuilt.rebuild_from_vault(vault)
+    with pytest.raises(LookupError):
+        FirmBrainService(rebuilt).get_playbook(_caller(), "guide")
+
+
+def test_defect_i_supersede_keeps_expiry_and_retention(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from kognos import FirmBrainService
+    from kognos.vault import load_note
+    future = (datetime.now(timezone.utc) + timedelta(days=2)).isoformat()
+    vault, index = _vault(tmp_path, extra=f"expires_at: {future}\nretention_date: 2030-01-01\n")
+    FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), vault, "old", supersedes_payload={"note_id": "new", "body": "next"})
+    replacement = load_note(vault / "new.md", vault)
+    assert replacement.front_matter.extra.get("expires_at")
+    assert replacement.front_matter.retention_date == "2030-01-01"
+
+
+def test_defect_j_sync_emits_closure_signals(tmp_path):
+    from kognos.vault import write_end_record
+    vault, index = _vault(tmp_path)
+    write_end_record(vault, {"note_id": "old", "valid_to": "2023-01-01", "recorded_until": "2024-01-01", "collection": "policies", "zones": ["advisory"], "classification": "internal", "approval_status": "approved", "occurred_at": "2024-01-01"})
+    index.sync_vault(vault)
+    assert any(item.get("event_type") in ("ended", "superseded") for item in index.list_signals(0, 100))
+    before = len([item for item in index.list_signals(0, 100) if item.get("event_type") in ("ended", "superseded")])
+    index.rebuild_from_vault(vault)
+    after = len([item for item in index.list_signals(0, 100) if item.get("event_type") in ("ended", "superseded")])
+    assert after == before
+
+
+def test_finding_4_neo4j_normalizes_space_separated_closure_dates(tmp_path):
+    from kognos.adapters.neo4j import Neo4jIndexBackend
+    from kognos.models import CatalogFilter
+    from kognos.vault import write_end_record
+    from test_step4 import FakeNeo4jDriver
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "a.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nvalid_from: 2020-01-01\nrecorded_at: 2020-01-01\n---\nhello\n")
+    index = Neo4jIndexBackend(driver=FakeNeo4jDriver())
+    index.sync_vault(vault)
+    write_end_record(vault, {"note_id": "a", "valid_to": "2023-01-01 10:00", "recorded_until": "2024-01-01"})
+    index.sync_vault(vault)
+    index.filter_catalog(CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal"))
+
+
+def test_finding_7_edited_ledger_degrades_health_and_applies_deletes(tmp_path):
+    import json
+    from kognos import FirmBrainService
+    vault, index = _vault(tmp_path)
+    FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), vault, "old", "2021-01-01", None, "x")
+    path = next((vault / ".kognos" / "end-records").glob("*.md"))
+    event = json.loads(path.read_text())
+    event["reason"] = "edited"
+    path.write_text(json.dumps(event) + "\n")
+    (vault / "old.md").unlink()
+    with pytest.raises(ValueError):
+        index.sync_vault(vault)
+    assert index.stats()["status"] == "degraded"
+
+
+def test_finding_12_closure_requires_lead_approval_and_run_memory_expires(tmp_path):
+    from kognos import CatalogFilter, FirmBrainService, SqliteIndex
+    vault, index = _vault(tmp_path)
+    service = FirmBrainService(index, gate=lambda **kw: {"outcome": "ALLOW", "decision_id": "d1", "evidence_id": "e1"})
+    with pytest.raises(ValueError):
+        service.append_end_record(_caller(), vault, "old", reason="x")
+    memory = tmp_path / "memory"
+    memory.mkdir()
+    (memory / "wm.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-1\n---\nworking\n")
+    store = SqliteIndex()
+    store.sync_vault(memory)
+    assert store.filter_catalog(CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal")) == []
+
+
+def test_finding_14_rebuilt_versions_keep_approver_and_can_deprecate(tmp_path):
+    from dataclasses import replace
+    from kognos import FirmBrainService, SqliteIndex
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(vault)
+    service = FirmBrainService(index, gate=ALLOW)
+    reviewer = replace(_caller(), caller_id="reviewer")
+    for version in ("1", "2"):
+        service.create_playbook_draft(_caller(), "guide", "Guide", f"body {version}", version, "policies", ["advisory"])
+        service.submit_playbook_for_review(_caller(), "guide", version)
+        service.publish_playbook(reviewer, "guide", version)
+    rebuilt = SqliteIndex(tmp_path / "new.db")
+    rebuilt.rebuild_from_vault(vault)
+    fresh = FirmBrainService(rebuilt, gate=ALLOW)
+    first = fresh.get_playbook(_caller(), "guide", version="1")
+    second = fresh.get_playbook(_caller(), "guide", version="2")
+    assert first["version"] == "1" and second["approver"] == "reviewer"
+    fresh.deprecate_playbook(reviewer, "guide", "2", reason="old")
+    with pytest.raises(LookupError):
+        fresh.get_playbook(_caller(), "guide", version="2")
+

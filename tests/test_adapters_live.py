@@ -42,7 +42,7 @@ def test_live_service_and_storage(live_backend, setup):
     from kognos.vault import _instant
     assert _instant(live_backend.get_note('signal')['recorded_at']).isoformat().startswith('2020-01-01T00:00:00')
     service = FirmBrainService(live_backend, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
-    responses = [service.whoami(caller), service.get_truth_map(caller), service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'), service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'), service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello', 'run_id': 'live-run'}), service.health(caller)]
+    responses = [service.whoami(caller), service.get_truth_map(caller), service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'), service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'), service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello', 'run_id': 'live-run', 'expires_at': '2099-01-01'}), service.health(caller)]
     assert responses[2]['passages'] and responses[6]['signals']
     for response in responses: json.dumps(response)
 
@@ -99,4 +99,44 @@ def test_live_closures_and_step4_regressions(live_backend, tmp_path):
     caller = CallerContext('agent', 'help', ['policies'], ['advisory'], 'internal')
     service = FirmBrainService(live_backend, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
     if hasattr(live_backend, 'get_note') and live_backend.get_note('b'):
-        service.propose(caller, 'working', {'text': 'hello', 'run_id': 'live-run'})
+        service.propose(caller, 'working', {'text': 'hello', 'run_id': 'live-run', 'expires_at': '2099-01-01'})
+
+
+def test_live_postgres_rollback_and_non_superuser(live_backend):
+    if not hasattr(live_backend, 'conn'):
+        pytest.skip('postgres only')
+    import os
+    from kognos.adapters.postgres import PostgresAgeIndexBackend
+    try:
+        live_backend.conn.execute('SELECT 1/0')
+    except Exception:
+        live_backend.conn.rollback()
+        live_backend._prepare_session()
+    live_backend.get_note('missing')
+    live_backend.conn.execute('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kognos_reader')
+    live_backend.conn.execute('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kognos_reader')
+    live_backend.conn.commit()
+    role = 'kognos_reader'
+    try:
+        other = PostgresAgeIndexBackend(dsn=os.environ['KOGNOS_TEST_POSTGRES_DSN'].replace('ubuntu', role) if 'ubuntu' in os.environ['KOGNOS_TEST_POSTGRES_DSN'] else f"postgresql://{role}@127.0.0.1:5432/kognos", graph_name=live_backend.graph_name)
+    except Exception as exc:
+        pytest.fail(f'non-superuser connect failed: {exc}')
+    try:
+        other.get_note('missing')
+    finally:
+        other.close()
+
+
+def test_live_neo4j_space_separated_closure_dates(live_backend, tmp_path):
+    if not hasattr(live_backend, 'driver'):
+        pytest.skip('neo4j only')
+    from kognos.models import CatalogFilter
+    from kognos.vault import write_end_record
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    (vault / 'a.md').write_text('---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nvalid_from: 2020-01-01\nrecorded_at: 2020-01-01\n---\nhello\n')
+    live_backend.sync_vault(vault)
+    write_end_record(vault, {'note_id': 'a', 'valid_to': '2023-01-01 10:00', 'recorded_until': '2024-01-01'})
+    live_backend.sync_vault(vault)
+    live_backend.filter_catalog(CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal', as_of_valid='2023-01-02', as_of_recorded='2024-01-02'))
+

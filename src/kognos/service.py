@@ -100,15 +100,17 @@ class FirmBrainService:
                 result["graph_paths"] = neighbours
         return result
 
-    def _vault_playbook(self, caller: CallerContext, key: str) -> dict:
+    def _vault_playbook(self, caller: CallerContext, key: str, version: str | None = None) -> dict:
         f = self._filter(caller, approval_statuses=["approved"])
         records = self.index.filter_catalog(f, limit=2**31-1)
-        matches = [r for r in records if (r["playbook_key"] == key or (r["collection"] == "playbooks" and r["note_id"].split("/")[-1] == key)) and (not r["published_at"] or _instant(r["published_at"]) <= datetime.now(timezone.utc))]
+        matches = [r for r in records if (r["playbook_key"] == key or (r["collection"] == "playbooks" and r["note_id"].split("/")[-1] == key)) and (version is None or str(r["version"] or "") == str(version)) and (not r["published_at"] or _instant(r["published_at"]) <= datetime.now(timezone.utc))]
         if not matches:
             raise NotFoundError("Playbook unavailable")
         r = max(matches, key=lambda r: (_instant(r["published_at"] or "0001-01-01"), str(r["version"] or "")))
         sections = self._sections(r["note_id"], caller)
-        return {"key": key, "title": r["title"], "body": self._render(sections), "version": r["version"], "published_at": r["published_at"], "citation": {k: r.get(k) for k in ("note_id", "path", "content_hash", "source_ref")}}
+        from .vault import parse_front_matter
+        extra = parse_front_matter(r.get("raw_text") or "")[0]
+        return {"key": key, "title": r["title"], "body": self._render(sections), "version": r["version"], "published_at": r["published_at"], "approver": extra.get("approver"), "valid_to": r.get("valid_to"), "citation": {k: r.get(k) for k in ("note_id", "path", "content_hash", "source_ref")}}
 
     def resolve_source(self, caller: CallerContext, question_class: str) -> dict:
         try:
@@ -203,22 +205,71 @@ class FirmBrainService:
         self._filter(caller)
         if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
             raise ValueError("Limit must be positive")
-        # Legacy note cursors remain readable for existing integrations.
-        if isinstance(cursor, str) and cursor and not cursor.isdigit() and not cursor.startswith(("signal:", "v2:", "v3:")):
-            return self._legacy_signals_since(caller, cursor, limit=limit)
+        now = datetime.now(timezone.utc)
+        instant = min(_instant(as_of), now) if as_of else now
+        durable_only = isinstance(cursor, int) and not isinstance(cursor, bool) or isinstance(cursor, str) and (cursor.isdigit() or cursor.startswith(("signal:", "v2:")))
+        if durable_only:
+            return self._durable_signals_since(caller, cursor, limit=limit, instant=instant)
+        legacy_after = None
+        durable_after = 0
         pending = []
-        merge_offset = 0
-        merge_cursor = cursor is None or cursor == ""
-        if isinstance(cursor, str) and cursor.startswith("v3:"):
+        delivered = set()
+        if isinstance(cursor, str) and cursor.startswith("v4:"):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
-                merge_offset = state["offset"]
-                if not isinstance(merge_offset, int) or merge_offset < 0:
+                legacy_after = tuple(state["legacy_after"]) if state.get("legacy_after") else None
+                durable_after = state["durable_after"]
+                pending = state.get("pending") or []
+                delivered = set(state.get("delivered") or [])
+                if not isinstance(durable_after, int) or durable_after < 0:
                     raise ValueError
             except Exception as exc:
                 raise ValueError("Invalid cursor") from exc
-            merge_cursor = True
-            cursor = 0
+        elif isinstance(cursor, str) and cursor.startswith("v3:"):
+            raise ValueError("Invalid cursor")
+        elif isinstance(cursor, str) and cursor:
+            try:
+                legacy_after = tuple(json.loads(base64.urlsafe_b64decode(cursor.encode()).decode()))
+                if len(legacy_after) != 3:
+                    raise ValueError
+            except Exception as exc:
+                raise ValueError("Invalid cursor") from exc
+        elif cursor not in (None, ""):
+            raise ValueError("Invalid cursor")
+        legacy = self._legacy_signals_since(caller, limit=2**31-1)["signals"]
+        if legacy_after:
+            legacy = [item for item in legacy if (item["timestamp"], item["note_id"], item["field"]) > legacy_after]
+        durable_page = self._durable_signals_since(caller, {"after": durable_after, "pending": pending}, limit=2**31-1, instant=instant)
+        durable = [item for item in durable_page["signals"] if item["id"] not in delivered]
+        merged = sorted(
+            [*legacy, *durable],
+            key=lambda item: (
+                item.get("timestamp") or item.get("occurred_at") or item.get("created_at") or "",
+                str(item.get("note_id") or item.get("id") or ""),
+                str(item.get("field") or item.get("event_type") or ""),
+            ),
+        )
+        page = merged[:limit]
+        next_legacy = legacy_after
+        next_durable = durable_after
+        next_delivered = set(delivered)
+        for item in page:
+            if "event_type" in item and "id" in item:
+                next_durable = max(next_durable, item["id"])
+                next_delivered.add(item["id"])
+            elif item.get("timestamp"):
+                next_legacy = (item["timestamp"], item["note_id"], item["field"])
+        pending_ids = []
+        if durable_page["next_cursor"].startswith("v2:"):
+            pending_ids = json.loads(base64.urlsafe_b64decode(durable_page["next_cursor"][3:].encode()).decode()).get("pending") or []
+        state = {"legacy_after": list(next_legacy) if next_legacy else None, "durable_after": next_durable, "pending": pending_ids, "delivered": sorted(next_delivered)}
+        next_cursor = "v4:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
+        return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": len(merged) > limit}
+
+    def _durable_signals_since(self, caller, cursor, *, limit, instant):
+        pending = []
+        if isinstance(cursor, dict):
+            after, pending = cursor.get("after", 0), cursor.get("pending") or []
         elif isinstance(cursor, str) and cursor.startswith("v2:"):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
@@ -235,29 +286,6 @@ class FirmBrainService:
             after = int(cursor.removeprefix("signal:"))
         else:
             raise ValueError("Invalid cursor")
-        now = datetime.now(timezone.utc)
-        instant = min(_instant(as_of), now) if as_of else now
-        stored = self.index.list_signals(0, 100000)
-        visible_stored = any(self._signal_visible(caller, x, instant) for x in stored)
-        if merge_cursor and as_of is None and not visible_stored:
-            legacy = self._legacy_signals_since(caller, limit=limit)
-            if legacy["signals"]:
-                return {**legacy, "next_cursor": legacy["cursor"], "has_more": len(legacy["signals"]) == limit}
-        if merge_cursor and as_of is None and visible_stored:
-            durable = self.list_signals_since(caller, 0, limit=2**31-1, as_of=as_of)["signals"]
-            legacy = self._legacy_signals_since(caller, limit=2**31-1)["signals"]
-            merged = sorted(
-                [*legacy, *durable],
-                key=lambda item: (
-                    item.get("timestamp") or item.get("occurred_at") or item.get("created_at") or "",
-                    str(item.get("note_id") or item.get("id") or ""),
-                    str(item.get("field") or item.get("event_type") or ""),
-                ),
-            )
-            page = merged[merge_offset:merge_offset + limit]
-            next_offset = merge_offset + len(page)
-            next_cursor = "v3:" + base64.urlsafe_b64encode(json.dumps({"offset": next_offset}, separators=(",", ":")).encode()).decode()
-            return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": next_offset < len(merged)}
         rows = self.index.list_signals(0, 2**31-1)
         candidates = [x for x in rows if x["id"] > after or x["id"] in pending]
         visible = []
@@ -325,12 +353,18 @@ class FirmBrainService:
                 name = hashlib.sha256((item["key"] + "\0" + item["version"]).encode()).hexdigest()
                 path = root / "playbooks" / (name + ".md")
                 path.parent.mkdir(parents=True, exist_ok=True)
-                fields = {"title": item["title"], "playbook_key": item["key"], "version": item["version"], "published_at": item["published_at"], "collection": item["collection"], "zones": item["zones"], "classification": item["classification"], "approval_status": "approved", "recorded_at": item["recorded_at"], "source_ref": item.get("source_ref", "")}
-                raw = "---\n" + "".join(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in fields.items()) + "---\n" + item["body"] + "\n"
+                from .vault import dump_front_matter_value
+                fields = {"title": item["title"], "playbook_key": item["key"], "version": item["version"], "published_at": item["published_at"], "collection": item["collection"], "zones": item["zones"], "classification": item["classification"], "approval_status": "approved", "recorded_at": item["recorded_at"], "source_ref": item.get("source_ref", ""), "approver": item.get("approver", ""), "status": "published"}
+                for optional in ("valid_from", "valid_to", "recorded_until"):
+                    if item.get(optional):
+                        fields[optional] = item[optional]
+                raw = "---\n" + "".join(f"{k}: {dump_front_matter_value(v)}\n" for k, v in fields.items()) + "---\n" + item["body"] + "\n"
                 with path.open("x", encoding="utf-8") as stream:
                     stream.write(raw)
                 try:
                     note = load_note(path, root)
+                    if note.front_matter.collection != item["collection"] or set(note.front_matter.zones) != set(item["zones"]) or note.front_matter.classification != item["classification"] or note.front_matter.playbook_key != item["key"] or str(note.front_matter.version) != str(item["version"]):
+                        raise ValueError("Published playbook metadata changed")
                     self.index.index_note(note)
                 except Exception:
                     path.unlink(missing_ok=True)
@@ -365,6 +399,14 @@ class FirmBrainService:
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
         item = self._playbooks().get((key, version))
+        if not item:
+            try:
+                vault = self._vault_playbook(caller, key, version)
+                item = {**vault, "status": "published", "author": "", "collection": caller.collections[0], "zones": caller.zones, "classification": caller.max_classification, "recorded_at": vault.get("published_at")}
+                note = self.index.get_note(vault["citation"]["note_id"]) or {}
+                item.update(collection=note.get("collection") or item["collection"], zones=note.get("zones") or item["zones"], classification=note.get("classification") or item["classification"])
+            except NotFoundError:
+                item = None
         if not item or not self._playbook_allowed(caller, item):
             raise NotFoundError("Playbook unavailable")
         if item["status"] != expected:
@@ -383,10 +425,9 @@ class FirmBrainService:
             decision = self._playbook_gate(caller, "deprecate_playbook", item)
             item.update(deprecation_reason=reason, deprecation_decision_id=decision["decision_id"], deprecation_evidence_id=decision["evidence_id"])
         item["status"] = target
-        saved = self._save_playbook(caller, item)
         if target == "deprecated":
-            self._close_published_playbook(caller, saved, reason)
-        return saved
+            self._close_published_playbook(caller, item, reason)
+        return self._save_playbook(caller, item)
 
     def _close_published_playbook(self, caller, item, reason):
         from pathlib import Path
@@ -395,7 +436,7 @@ class FirmBrainService:
         note_id = citation.get("note_id")
         if not note_id:
             try:
-                note_id = self._vault_playbook(caller, item["key"])["citation"]["note_id"]
+                note_id = self._vault_playbook(caller, item["key"], item.get("version"))["citation"]["note_id"]
             except NotFoundError:
                 return
         if self.index.get_end_record(note_id):
@@ -430,9 +471,10 @@ class FirmBrainService:
                  item["status"] == "draft" and include_draft and caller.allow_drafts or
                  item["status"] == "deprecated" and include_deprecated)]
         try:
-            vault = self._vault_playbook(caller, key)
+            vault = self._vault_playbook(caller, key, version)
             workflow = self._playbooks().get((key, vault["version"]))
-            if (version is None or vault["version"] == version) and (not workflow or workflow.get("status") != "deprecated"):
+            closed = self.index.get_end_record(vault["citation"]["note_id"]) if hasattr(self.index, "get_end_record") else None
+            if (not workflow or workflow.get("status") != "deprecated") and not closed:
                 items.append({**vault, "status": "published"})
         except NotFoundError:
             pass
@@ -467,9 +509,16 @@ class FirmBrainService:
             raise ValueError("Note metadata does not match canonical content")
         if any(not classification_at_most(section.classification, caller.max_classification) for section in canonical.sections):
             raise AccessDeniedError("Note section outside caller scope")
-        payload = {**note.front_matter.extra, "note_id": note.note_id, "source_ref": note.front_matter.source_ref,
+        if any(part.startswith(".") for part in note.note_id.split("/")):
+            raise ValueError("Invalid note ID")
+        if note.front_matter.playbook_key or note.front_matter.published_at:
+            raise ValueError("Playbook publication requires the playbook workflow")
+        if tier == "working" and not note.front_matter.extra.get("expires_at"):
+            raise ValueError("Working memory requires expires_at")
+        payload = {**asdict(note.front_matter), **note.front_matter.extra, "note_id": note.note_id, "source_ref": note.front_matter.source_ref,
                    "body": note.body, "content_hash": note.content_hash, "collection": note.front_matter.collection,
-                   "zones": note.front_matter.zones, "classification": note.front_matter.classification, "approval_status": note.front_matter.approval_status}
+                   "zones": note.front_matter.zones, "classification": note.front_matter.classification, "approval_status": note.front_matter.approval_status,
+                   "playbook_key": note.front_matter.playbook_key, "version": note.front_matter.version, "published_at": note.front_matter.published_at}
         validate_tier(tier, payload, caller.caller_id)
         fm = note.front_matter
         if (fm.collection not in caller.collections or not set(fm.zones).intersection(caller.zones)
@@ -529,7 +578,7 @@ class FirmBrainService:
         original = load_note(source, root)
         if any(not classification_at_most(section.classification, caller.max_classification) for section in original.sections):
             raise AccessDeniedError("Note section outside caller scope")
-        validate_tier("institutional", {"knowledge_lead_approval": decision["evidence_id"]}, caller.caller_id)
+        validate_tier("institutional", {"knowledge_lead_approval": decision.get("knowledge_lead_approval")}, caller.caller_id)
         if self.index.get_end_record(note_id) or any(e["note_id"] == note_id for e in read_end_records(root)):
             raise ValueError("Note is already closed")
         valid_to, recorded_until = end_times(note, valid_to, recorded_until)
@@ -552,20 +601,29 @@ class FirmBrainService:
                 replacement_path = (root / (new_id + ".md")).resolve()
                 if not replacement_path.is_relative_to(root) or not replacement_path.parent.is_dir() or self.index.get_note(new_id):
                     raise ValueError("Invalid or existing replacement")
-                fields = {key: note[key] for key in ("title", "ontology_class", "collection", "classification", "owner", "source_ref", "approval_status") if note.get(key) is not None}
+                fields = {key: note[key] for key in ("title", "ontology_class", "collection", "classification", "owner", "source_ref", "approval_status", "retention_date") if note.get(key) is not None}
                 fields.update(zones=note["zones"], valid_from=valid_to, recorded_at=recorded_until, supersedes=note_id)
+                if original.front_matter.extra.get("expires_at"):
+                    fields["expires_at"] = original.front_matter.extra["expires_at"]
                 fields.update({k: v for k, v in supersedes_payload.items() if k not in ("note_id", "body", "supersedes", "valid_from", "recorded_at", "valid_to", "recorded_until")})
                 if fields["collection"] not in caller.collections or not set(fields["zones"]).intersection(caller.zones) or not classification_at_most(fields["classification"], caller.max_classification):
                     raise AccessDeniedError("Replacement outside caller scope")
                 overrides = original.front_matter.sections
-                section_yaml = "sections:\n" + "".join(f"  - anchor: {json.dumps(x.anchor, ensure_ascii=False)}\n    classification: {json.dumps(x.classification, ensure_ascii=False)}\n" for x in overrides) if overrides else ""
-                text = "---\n" + "".join(f"{k}: {json.dumps(v, ensure_ascii=False)}\n" for k, v in fields.items()) + section_yaml + "---\n" + str(supersedes_payload.get("body", "")) + "\n"
+                from .vault import dump_front_matter_value
+                section_yaml = "sections:\n" + "".join(f"  - anchor: {dump_front_matter_value(x.anchor)}\n    classification: {dump_front_matter_value(x.classification)}\n" for x in overrides) if overrides else ""
+                text = "---\n" + "".join(f"{k}: {dump_front_matter_value(v)}\n" for k, v in fields.items()) + section_yaml + "---\n" + str(supersedes_payload.get("body", "")) + "\n"
                 if replacement_path.exists():
                     raise ValueError("Replacement already exists")
                 replacement = load_note(replacement_path, root, data=text.encode("utf-8"))
                 fm = replacement.front_matter
                 if fm.collection != note["collection"] or set(fm.zones) != set(note["zones"]) or fm.classification != note["classification"] or fm.approval_status != note["approval_status"]:
                     raise AccessDeniedError("Replacement scope changed")
+                if fm.playbook_key or fm.published_at:
+                    raise AccessDeniedError("Replacement introduced playbook publication")
+                if original.front_matter.extra.get("expires_at") and fm.extra.get("expires_at") != original.front_matter.extra.get("expires_at"):
+                    raise AccessDeniedError("Replacement dropped expiry")
+                if original.front_matter.retention_date and fm.retention_date != original.front_matter.retention_date:
+                    raise AccessDeniedError("Replacement dropped retention")
                 original_classes = {x.anchor: x.classification for x in original.sections}
                 replacement_classes = {x.anchor: x.classification for x in replacement.sections}
                 if any(anchor not in replacement_classes or not classification_at_most(level, replacement_classes[anchor]) for anchor, level in original_classes.items() if level != original.front_matter.classification):
@@ -598,14 +656,33 @@ class FirmBrainService:
         payload = row["payload"]
         if row["submitted_by"] != caller.caller_id:
             raise AccessDeniedError("Proposal does not match note")
-        if "content_hash" in payload and payload.get("content_hash") != note.content_hash:
-            raise AccessDeniedError("Proposal does not match note")
-        if "note_id" in payload and payload.get("note_id") != note.note_id:
-            raise AccessDeniedError("Proposal does not match note")
+        bound = False
+        if "content_hash" in payload:
+            bound = True
+            if payload.get("content_hash") != note.content_hash:
+                raise AccessDeniedError("Proposal does not match note")
+        if "note_id" in payload:
+            bound = True
+            if payload.get("note_id") != note.note_id:
+                raise AccessDeniedError("Proposal does not match note")
+        if "body" in payload:
+            bound = True
+            if payload.get("body") != note.body:
+                raise AccessDeniedError("Proposal does not match note")
+        if "text" in payload:
+            bound = True
+            if payload.get("text") != note.body and payload.get("text") != note.body.strip():
+                raise AccessDeniedError("Proposal does not match note")
+        if not bound:
+            raise AccessDeniedError("Proposal is not bound to a note")
         for key in ("collection", "zones", "classification", "approval_status"):
             if key in payload and payload.get(key) != getattr(note.front_matter, key):
                 raise AccessDeniedError("Proposal scope does not match note")
-        return self.apply_writeback(caller, row["kind"], note)
+        if payload.get("_applied"):
+            raise AccessDeniedError("Proposal already applied")
+        result = self.apply_writeback(caller, row["kind"], note)
+        self.index.record_proposal(str(uuid.uuid4()), row["kind"], {**payload, "_applied": True, "_proposal_id": proposal_id, "_applied_note_id": note.note_id, "_applied_content_hash": note.content_hash}, caller.caller_id)
+        return {**result, "proposalId": proposal_id}
 
     def health(self, caller: CallerContext | None = None) -> dict:
         return self.index.stats()

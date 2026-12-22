@@ -155,6 +155,21 @@ class SqliteIndex:
         if not row: return None
         return {**dict(row), "submitted_by": row["caller_id"], "payload": json.loads(row["payload"])}
 
+    def _closure_signal_exists(self, note_id):
+        for row in self.list_signals(0, 2**31-1):
+            payload = row.get("payload") if isinstance(row.get("payload"), dict) else {}
+            if row.get("event_type") in ("ended", "superseded") and payload.get("note_id") == note_id:
+                return True
+        return False
+
+    def _emit_closure_signal(self, event):
+        if self._closure_signal_exists(event["note_id"]):
+            return
+        envelope = {k: event.get(k) for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}
+        if not envelope.get("occurred_at"):
+            envelope["occurred_at"] = event.get("recorded_until")
+        self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if event.get("superseding_note_id") else "ended", json.dumps({"_kognos_signal": envelope, "data": event})))
+
     def sync_end_records(self, records):
         with self.conn:
             self.conn.execute("DELETE FROM end_records")
@@ -262,6 +277,10 @@ class SqliteIndex:
     def _validated_ledger(self, root):
         try:
             records = read_end_records(root)
+            for event in records:
+                existing = self.get_end_record(event["note_id"])
+                if existing and existing != event:
+                    raise ValueError("Conflicting end records")
         except Exception as exc:
             with self.conn:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('ledger_error',?)", (str(exc),))
@@ -284,6 +303,8 @@ class SqliteIndex:
         summary = self.sync_vault(root)
         if summary["failed"]:
             raise ValueError(f"Rebuild failed for {len(summary['failed'])} file(s)")
+        for event in read_end_records(root):
+            self._emit_closure_signal(event)
         return summary["added"]
 
     def _record_file(self, note_id, stat, data):
@@ -321,6 +342,7 @@ class SqliteIndex:
                     raise ValueError("Conflicting end records")
                 if not existing_end:
                     self.conn.execute("INSERT INTO end_records VALUES (?,?,?,?)", (event["note_id"], event["valid_to"], event["recorded_until"], json.dumps(event)))
+                    self._emit_closure_signal(event)
 
             for note_id in sorted(existing.keys() - paths.keys()):
                 self._remove(note_id)
@@ -386,7 +408,9 @@ class SqliteIndex:
             if f.ontology_class and d["ontology_class"] != f.ontology_class: continue
             if f.owner and d["owner"] != f.owner: continue
             from .vault import parse_front_matter
-            expiry = parse_front_matter(d["raw_text"])[0].get("expires_at")
+            extra = parse_front_matter(d["raw_text"])[0]
+            expiry = extra.get("expires_at")
+            if extra.get("run_id") and not expiry: continue
             if expiry and _instant(expiry) <= now: continue
             active = True
             closure = self.get_end_record(d["note_id"])

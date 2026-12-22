@@ -125,7 +125,8 @@ class Neo4jIndexBackend:
         props = {k: getattr(f, k) for k in fields}
         for key in ('valid_from', 'valid_to', 'recorded_at', 'recorded_until', 'retention_date', 'published_at'):
             if props[key]: props[key] = _instant(props[key]).isoformat()
-        props['expires_at'] = f.extra.get('expires_at')
+        if f.extra.get('expires_at'):
+            props['expires_at'] = _instant(f.extra['expires_at']).isoformat()
         props.update(index_id=self.index_id, note_id=note.note_id, path=str(note.path), title=f.title or note.note_id,
                      content_hash=note.content_hash, body=note.body, raw_text=note.raw_text, indexed=True)
         sections = [dict(index_id=self.index_id, position=i, note_id=note.note_id, anchor=s.anchor, heading=s.heading, level=s.level,
@@ -257,6 +258,8 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge 
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
             for note in notes: self.index_note(note)
             self.sync_end_records(records)
+            for event in records:
+                self._emit_closure_signal(event)
             self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'vault_root', 'value': str(root)})
             return len(notes)
         return self._transaction(rebuild)
@@ -311,10 +314,16 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
     def _validated_ledger(self, root):
         try:
             records = read_end_records(root)
+            for event in records:
+                existing = self.get_end_record(event['note_id'])
+                if existing and existing != event:
+                    raise ValueError('Conflicting end records')
         except Exception as exc:
             self._ledger_error = str(exc)
+            self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
             raise ValueError('Invalid closure ledger') from exc
         self._ledger_error = None
+        self._run('MATCH (m:KognosMeta {index_id: $index_id, key: $key}) DELETE m', {'key': 'ledger_error'})
         return records
 
     def get_vault_root(self):
@@ -335,12 +344,14 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
     def sync_end_records(self, records):
         self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) DELETE e')
         for event in records:
-            self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**event, 'event_json': json.dumps(event)})
+            stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
+            self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**stored, 'event_json': json.dumps(event)})
 
     def record_end_record(self, event, replacement=None):
         def write():
             if self.get_end_record(event['note_id']): raise ValueError('Note is already closed')
-            self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**event, 'event_json': json.dumps(event)})
+            stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
+            self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**stored, 'event_json': json.dumps(event)})
             if replacement is not None:
                 self.validate_embedding_provider()
                 self.index_note(replacement)
@@ -355,7 +366,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         summary = json.loads(meta['last_sync_summary']) if meta.get('last_sync_summary') else None
         try: self.validate_embedding_provider()
         except ValueError: result['status'] = 'degraded'
-        if self._ledger_error or (summary and summary.get('failed')): result['status'] = 'degraded'
+        if self._ledger_error or meta.get('ledger_error') or (summary and summary.get('failed')): result['status'] = 'degraded'
         result.update(fts5_available=False, backend_name='neo4j', last_indexed_at=meta.get('last_indexed_at'), last_sync_summary={k: len(v) if isinstance(v, list) else v for k, v in summary.items()} if summary else None)
         return result
 
@@ -369,7 +380,11 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             meta = {r['key']: r['value'] for r in rows}
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
+            known = {row['note_id'] for row in self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) RETURN e.note_id AS note_id')}
             self.sync_end_records(records)
+            for event in records:
+                if event['note_id'] not in known:
+                    self._emit_closure_signal(event)
             rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true RETURN n.note_id AS note_id, n.content_hash AS content_hash')
             existing = {r['note_id']: r['content_hash'] for r in rows}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
@@ -386,6 +401,16 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
                 self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': key, 'value': value})
             return summary
         return self._transaction(sync)
+
+    def _emit_closure_signal(self, event):
+        for row in self.list_signals(0, 2**31-1):
+            payload = row.get('payload') if isinstance(row.get('payload'), dict) else {}
+            if row.get('event_type') in ('ended', 'superseded') and payload.get('note_id') == event['note_id']:
+                return
+        envelope = {k: event.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
+        if not envelope.get('occurred_at'):
+            envelope['occurred_at'] = event.get('recorded_until')
+        self.record_signal('superseded' if event.get('superseding_note_id') else 'ended', {'_kognos_signal': envelope, 'data': event})
 
     incremental_index = sync_vault
 

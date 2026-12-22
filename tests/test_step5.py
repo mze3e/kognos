@@ -10,7 +10,7 @@ def caller():
 
 
 @pytest.mark.parametrize(('tier', 'payload'), [
-    ('working', {'run_id': 'run-1'}),
+    ('working', {'run_id': 'run-1', 'expires_at': '2099-01-01'}),
     ('relationship', {'verifier': 'reviewer'}),
     ('institutional', {'knowledge_lead_approval': 'approval-1'}),
     ('verified_fact', {'source_ref': 'source-1'}),
@@ -28,7 +28,7 @@ def test_denied_proposal_does_not_write(tmp_path, caller, decision):
     index = SqliteIndex(tmp_path / 'index.db')
     service = FirmBrainService(index, gate=(lambda **kwargs: decision) if decision else None)
     with pytest.raises(PermissionError):
-        service.propose(caller, 'working', {'run_id': 'run-1'})
+        service.propose(caller, 'working', {'run_id': 'run-1', 'expires_at': '2099-01-01'})
     assert index.conn.execute('select count(*) from proposals').fetchone()[0] == 0
 
 
@@ -36,7 +36,7 @@ def test_human_approval_and_tier_validation(tmp_path, caller):
     index = SqliteIndex(tmp_path / 'index.db')
     service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'HUMAN_APPROVAL', 'approval_id': 'approval-1'})
     with pytest.raises(PermissionError):
-        service.propose(caller, 'working', {'run_id': 'run-1'})
+        service.propose(caller, 'working', {'run_id': 'run-1', 'expires_at': '2099-01-01'})
     for tier, payload in [('working', {'text': 'x'}), ('relationship', {'verifier': 'author'}), ('institutional', {'text': 'x'}), ('verified_fact', {'source_ref': ' '})]:
         with pytest.raises(ValueError):
             service.propose(caller, tier, payload)
@@ -48,7 +48,7 @@ def indexed_vault(tmp_path):
     vault = tmp_path / 'vault'
     vault.mkdir()
     path = vault / 'old.md'
-    path.write_text('---\ntitle: Old\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nvalid_from: 2020-01-01\nrecorded_at: 2020-01-01\nrun_id: run-1\n---\nold content\n')
+    path.write_text('---\ntitle: Old\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nvalid_from: 2020-01-01\nrecorded_at: 2020-01-01\nrun_id: run-1\nexpires_at: 2099-01-01\n---\nold content\n')
     index = SqliteIndex(tmp_path / 'index.db')
     index.sync_vault(vault)
     return vault, path, index, load_note(path, vault)
@@ -73,7 +73,7 @@ def test_append_end_record_supersedes_and_rebuilds(indexed_vault, caller, tmp_pa
     from kognos import CatalogFilter
     vault, path, index, _ = indexed_vault
     original = path.read_bytes()
-    service = FirmBrainService(index, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd1', 'evidence_id': 'e1'})
+    service = FirmBrainService(index, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd1', 'evidence_id': 'e1', 'knowledge_lead_approval': 'lead-1'})
     event = service.append_end_record(caller, vault, 'old', '2021-01-01', None, 'replaced', {'note_id': 'new', 'body': 'new content'})
     assert path.read_bytes() == original
     assert event['decision_id'] == 'd1' and event['evidence_id'] == 'e1'
@@ -94,7 +94,7 @@ def test_append_end_record_supersedes_and_rebuilds(indexed_vault, caller, tmp_pa
 @pytest.mark.parametrize(('valid_to', 'recorded_until'), [('2019-01-01', '2022-01-01'), ('2021-01-01', '2019-01-01')])
 def test_reject_backdated_closure(indexed_vault, caller, valid_to, recorded_until):
     vault, _, index, _ = indexed_vault
-    service = FirmBrainService(index, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
+    service = FirmBrainService(index, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e', 'knowledge_lead_approval': 'lead-1'})
     before = list(index.conn.iterdump())
     with pytest.raises(ValueError):
         service.append_end_record(caller, vault, 'old', valid_to, recorded_until)
@@ -133,7 +133,7 @@ def test_playbook_workflow_and_gate(tmp_path, caller):
     vault = tmp_path / 'vault'
     vault.mkdir()
     index.sync_vault(vault)
-    allow = lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'}
+    allow = lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e', 'knowledge_lead_approval': 'lead-1'}
     service = FirmBrainService(index, gate=allow)
     reviewer = replace(caller, caller_id='reviewer')
     denied = FirmBrainService(index, gate=lambda **kw: {'outcome': 'HUMAN_APPROVAL', 'approval_id': 'x'})

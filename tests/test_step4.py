@@ -289,6 +289,8 @@ class FakeNeo4jDriver:
             if 'DELETE e' in cypher:
                 self.end_records = {k:v for k,v in self.end_records.items() if k[0] != namespace}
                 return []
+            if 'RETURN e.note_id AS note_id' in cypher:
+                return [{'note_id': key[1]} for key in self.end_records if key[0] == namespace]
             event = self.end_records.get((namespace, params['note_id']))
             return [{'event_json': event['event_json']}] if event else []
         if cypher.startswith('CREATE (e:KognosEndRecord'):
