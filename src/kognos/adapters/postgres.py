@@ -39,19 +39,26 @@ class PostgresAgeIndexBackend:
             self._prepare_session()
 
     def _prepare_session(self):
-        try:
-            self._execute("SAVEPOINT kognos_session")
-            self._execute("LOAD 'age'")
-            self._execute("RELEASE SAVEPOINT kognos_session")
-        except Exception:
+        autocommit = bool(getattr(self.conn, "autocommit", False))
+        if autocommit:
             try:
-                self._execute("ROLLBACK TO SAVEPOINT kognos_session")
+                self._execute("LOAD 'age'")
             except Exception:
-                if self._owned:
-                    try:
-                        self.conn.rollback()
-                    except Exception:
-                        pass
+                pass
+        else:
+            try:
+                self._execute("SAVEPOINT kognos_session")
+                self._execute("LOAD 'age'")
+                self._execute("RELEASE SAVEPOINT kognos_session")
+            except Exception:
+                try:
+                    self._execute("ROLLBACK TO SAVEPOINT kognos_session")
+                except Exception:
+                    if self._owned:
+                        try:
+                            self.conn.rollback()
+                        except Exception:
+                            pass
         self._execute('SET search_path = public, ag_catalog')
         if self._owned:
             try:
@@ -313,8 +320,14 @@ class PostgresAgeIndexBackend:
             count = self._rebuild_from_vault(vault_path)
             self._commit()
             return count
-        except Exception:
+        except Exception as exc:
             self.conn.rollback()
+            self._ledger_error = str(exc)
+            try:
+                self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name, 'ledger_error', str(exc)))
+                self._commit()
+            except Exception:
+                pass
             raise
 
     def _rebuild_from_vault(self, vault_path):
@@ -427,6 +440,10 @@ class PostgresAgeIndexBackend:
         row = self._execute("SELECT kind,payload,submitted_by FROM kognos_proposals WHERE graph_name=%s AND proposal_id=%s", (self.graph_name, proposal_id)).fetchone()
         return dict(kind=row[0], payload=json.loads(row[1]) if isinstance(row[1], str) else row[1], submitted_by=row[2]) if row else None
 
+    def replace_end_record(self, event):
+        self._execute("UPDATE kognos_end_records SET event_json=%s WHERE graph_name=%s AND note_id=%s", (json.dumps(event), self.graph_name, event['note_id']))
+        self._commit()
+
     def get_end_record(self, note_id):
         row = self._execute("SELECT event_json FROM kognos_end_records WHERE graph_name=%s AND note_id=%s", (self.graph_name, note_id)).fetchone()
         return json.loads(row[0]) if row else None
@@ -478,9 +495,6 @@ class PostgresAgeIndexBackend:
             if not ledger_conflict:
                 known = {row[0] for row in self._execute("SELECT note_id FROM kognos_end_records WHERE graph_name=%s", (self.graph_name,)).fetchall()}
                 self.sync_end_records(records)
-                for event in records:
-                    if event['note_id'] not in known:
-                        self._emit_closure_signal(event)
             existing = {r[0]: r[1] for r in self._execute("SELECT note_id,content_hash FROM kognos_notes WHERE graph_name = %s", (self.graph_name,)).fetchall()}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
             summary = dict(added=0, updated=0, removed=0, unchanged=0, failed=[])
@@ -489,7 +503,16 @@ class PostgresAgeIndexBackend:
                 summary['removed'] += 1
             for note_id, path in paths.items():
                 if ledger_conflict:
-                    summary['unchanged'] += 1
+                    try:
+                        note = load_note(path, root)
+                        changed = existing.get(note_id) not in (None, note.content_hash)
+                    except Exception:
+                        changed = note_id in existing
+                    if changed:
+                        self._remove_note(note_id)
+                        summary['removed'] += 1
+                    else:
+                        summary['unchanged'] += 1
                     continue
                 try:
                     note = load_note(path, root)
@@ -502,29 +525,38 @@ class PostgresAgeIndexBackend:
                 else:
                     self._index_note(note)
                     summary['updated' if note_id in existing else 'added'] += 1
+            if not ledger_conflict:
+                for event in records:
+                    self._emit_closure_signal(event)
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
-            for key, value in [('vault_root', str(root)), ('parser_version', '6'), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
+            meta_rows = [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]
+            if not ledger_conflict:
+                meta_rows.append(('parser_version', '6'))
+            for key, value in meta_rows:
                 self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name,key,value))
             self._commit()
-            if ledger_conflict:
-                raise ValueError('Invalid closure ledger')
-            return summary
         except Exception:
             self.conn.rollback()
             self._prepare_session()
             raise
+        if ledger_conflict:
+            raise ValueError('Invalid closure ledger')
+        return summary
 
     def _emit_closure_signal(self, event):
-        for row in self.list_signals(0, 2**31-1):
-            payload = row.get('payload') if isinstance(row.get('payload'), dict) else {}
-            if row.get('event_type') in ('ended', 'superseded') and payload.get('note_id') == event['note_id']:
-                return
         note = self.get_note(event['note_id']) or {}
         envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
         if not envelope.get('occurred_at'):
             envelope['occurred_at'] = event.get('recorded_until')
         envelope['approval_status'] = envelope.get('approval_status') or 'approved'
-        self._execute("INSERT INTO kognos_signals (graph_name,event_type,payload,created_at) VALUES (%s,%s,%s,%s)", (self.graph_name, 'superseded' if event.get('superseding_note_id') else 'ended', json.dumps({'_kognos_signal': envelope, 'data': event}), datetime.now(timezone.utc).isoformat()))
+        payload = {'_kognos_signal': envelope, 'data': event}
+        for row in self.list_signals(0, 2**31-1):
+            stored = row.get('payload') if isinstance(row.get('payload'), dict) else {}
+            if row.get('event_type') in ('ended', 'superseded') and (row.get('note_id') or stored.get('note_id')) == event['note_id']:
+                if not row.get('collection') and envelope.get('collection'):
+                    self._execute("UPDATE kognos_signals SET payload=%s WHERE graph_name=%s AND id=%s", (json.dumps(payload), self.graph_name, row['id']))
+                return
+        self._execute("INSERT INTO kognos_signals (graph_name,event_type,payload,created_at) VALUES (%s,%s,%s,%s)", (self.graph_name, 'superseded' if event.get('superseding_note_id') else 'ended', json.dumps(payload), datetime.now(timezone.utc).isoformat()))
 
     incremental_index = sync_vault
 

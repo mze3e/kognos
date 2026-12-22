@@ -12,6 +12,8 @@ kognos doctor --vault ./vault --db ./kognos.sqlite3
 kognos index --vault ./vault --db ./kognos.sqlite3
 ```
 
+Ordinary notes in the playbooks collection cannot be added or superseded through the service. A closure time may be up to five minutes before the call completes.
+
 The Firm Brain contract has nine tools: `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. Mount the dispatcher behind Kognita's MCP proxy and supply a trusted caller context. Missing or unauthorized passages and playbooks raise `NotFoundError`; missing entitlements raise `AccessDeniedError`; locked proposals raise `ProposeLockedError`. Proposals never change vault files.
 
 See [the plan](docs/PLAN.md) for the architecture and roadmap. The JavaScript scaffold remains available separately. MIT licensed; see [LICENSE](LICENSE).

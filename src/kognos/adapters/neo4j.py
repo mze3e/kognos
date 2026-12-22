@@ -20,11 +20,11 @@ AND ($zones IS NULL OR any(z IN n.zones WHERE z IN $zones))
 AND n.classification IN $classifications AND n.approval_status IN $statuses
 AND ($owner IS NULL OR n.owner = $owner)
 AND ($ontology_class IS NULL OR n.ontology_class = $ontology_class)
-AND (n.valid_from IS NULL OR datetime(n.valid_from) <= datetime($valid))
-AND (n.valid_to IS NULL OR datetime($valid) < datetime(n.valid_to))
-AND (n.recorded_at IS NULL OR datetime(n.recorded_at) <= datetime($recorded))
-AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(n.recorded_until))
-AND (n.expires_at IS NULL OR (n.expires_at =~ '[0-9][0-9][0-9][0-9]-.*' AND datetime(n.expires_at) > datetime()))
+AND (n.valid_from IS NULL OR datetime(replace(n.valid_from, ' ', 'T')) <= datetime($valid))
+AND (n.valid_to IS NULL OR datetime($valid) < datetime(replace(n.valid_to, ' ', 'T')))
+AND (n.recorded_at IS NULL OR datetime(replace(n.recorded_at, ' ', 'T')) <= datetime($recorded))
+AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(replace(n.recorded_until, ' ', 'T')))
+AND (n.expires_at IS NULL OR (n.expires_at =~ '[0-9][0-9][0-9][0-9]-.*' AND datetime(replace(n.expires_at, ' ', 'T')) > datetime()))
 AND (n.run_id IS NULL OR n.run_id = '' OR n.expires_at IS NOT NULL OR (n.source_ref IS NOT NULL AND n.source_ref <> '') OR (n.verifier IS NOT NULL AND n.verifier <> '') OR (n.knowledge_lead_approval IS NOT NULL AND n.knowledge_lead_approval <> ''))
 AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_id}) WHERE datetime($recorded) >= datetime(c.recorded_until) AND datetime($valid) >= datetime(c.valid_to) }"""
 
@@ -256,6 +256,14 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge 
         return result
 
     def rebuild_from_vault(self, vault_path):
+        try:
+            return self._rebuild_from_vault(vault_path)
+        except Exception as exc:
+            self._ledger_error = str(exc)
+            self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
+            raise
+
+    def _rebuild_from_vault(self, vault_path):
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
@@ -352,6 +360,10 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         item['payload'] = json.loads(item['payload'])
         return item
 
+    def replace_end_record(self, event):
+        stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
+        self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) SET e.valid_to = $valid_to, e.recorded_until = $recorded_until, e.event_json = $event_json', {**stored, 'event_json': json.dumps(event)})
+
     def get_end_record(self, note_id):
         rows = self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) RETURN e.event_json AS event_json', {'note_id': note_id})
         return json.loads(rows[0]['event_json']) if rows else None
@@ -403,9 +415,6 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             if not ledger_conflict:
                 known = {row['note_id'] for row in self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) RETURN e.note_id AS note_id')}
                 self.sync_end_records(records)
-                for event in records:
-                    if event['note_id'] not in known:
-                        self._emit_closure_signal(event)
             rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true RETURN n.note_id AS note_id, n.content_hash AS content_hash')
             existing = {r['note_id']: r['content_hash'] for r in rows}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
@@ -414,7 +423,16 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
                 self.remove_note(note_id); summary['removed'] += 1
             for note_id, path in paths.items():
                 if ledger_conflict:
-                    summary['unchanged'] += 1
+                    try:
+                        note = load_note(path, root)
+                        changed = note_id in existing and existing.get(note_id) != note.content_hash
+                    except Exception:
+                        changed = note_id in existing
+                    if changed:
+                        self.remove_note(note_id)
+                        summary['removed'] += 1
+                    else:
+                        summary['unchanged'] += 1
                     continue
                 try:
                     note = load_note(path, root)
@@ -425,8 +443,14 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
                 if existing.get(note_id) == note.content_hash and meta.get('parser_version') == '6': summary['unchanged'] += 1
                 else:
                     self.index_note(note); summary['updated' if note_id in existing else 'added'] += 1
+            if not ledger_conflict:
+                for event in records:
+                    self._emit_closure_signal(event)
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
-            for key, value in [('vault_root', str(root)), ('parser_version', '6'), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
+            meta_rows = [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]
+            if not ledger_conflict:
+                meta_rows.append(('parser_version', '6'))
+            for key, value in meta_rows:
                 self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': key, 'value': value})
             return summary
         summary = self._transaction(sync)
@@ -435,16 +459,19 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         return summary
 
     def _emit_closure_signal(self, event):
-        for row in self.list_signals(0, 2**31-1):
-            payload = row.get('payload') if isinstance(row.get('payload'), dict) else {}
-            if row.get('event_type') in ('ended', 'superseded') and payload.get('note_id') == event['note_id']:
-                return
         note = self.get_note(event['note_id']) or {}
         envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
         if not envelope.get('occurred_at'):
             envelope['occurred_at'] = event.get('recorded_until')
         envelope['approval_status'] = envelope.get('approval_status') or 'approved'
-        self.record_signal('superseded' if event.get('superseding_note_id') else 'ended', {'_kognos_signal': envelope, 'data': event})
+        payload = {'_kognos_signal': envelope, 'data': event}
+        for row in self.list_signals(0, 2**31-1):
+            stored = row.get('payload') if isinstance(row.get('payload'), dict) else {}
+            if row.get('event_type') in ('ended', 'superseded') and (row.get('note_id') or stored.get('note_id')) == event['note_id']:
+                if not row.get('collection') and envelope.get('collection'):
+                    self._run('MATCH (s:KognosSignal {index_id: $index_id, id: $id}) SET s.payload = $payload', {'id': row['id'], 'payload': json.dumps(payload)})
+                return
+        self.record_signal('superseded' if event.get('superseding_note_id') else 'ended', payload)
 
     incremental_index = sync_vault
 

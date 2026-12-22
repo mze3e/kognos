@@ -210,20 +210,25 @@ class FirmBrainService:
         durable_only = isinstance(cursor, int) and not isinstance(cursor, bool) or isinstance(cursor, str) and (cursor.isdigit() or cursor.startswith(("signal:", "v2:")))
         if durable_only:
             return self._durable_signals_since(caller, cursor, limit=limit, instant=instant)
-        legacy_after = None
+        legacy_seen = set()
         durable_after = 0
         pending = []
-        if isinstance(cursor, str) and cursor.startswith(("v4:", "v5:")):
+        if isinstance(cursor, str) and cursor.startswith(("v4:", "v5:", "v6:")):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
                 if not isinstance(state, dict):
                     raise ValueError
-                legacy_after = tuple(state["legacy_after"]) if state.get("legacy_after") else None
+                if cursor.startswith("v4:") and "legacy_seen" not in state and "durable_after" not in state:
+                    raise ValueError
+                seen = state.get("legacy_seen") or []
+                if not isinstance(seen, list) or any(not isinstance(item, list) or len(item) != 2 or not all(isinstance(part, str) for part in item) for item in seen):
+                    raise ValueError
+                legacy_seen = {tuple(item) for item in seen}
                 durable_after = state.get("durable_after") or 0
                 pending = state.get("pending") or []
-                if legacy_after is not None and len(legacy_after) != 3:
+                if not isinstance(durable_after, int) or isinstance(durable_after, bool) or durable_after < 0:
                     raise ValueError
-                if not isinstance(durable_after, int) or durable_after < 0 or not isinstance(pending, list):
+                if not isinstance(pending, list) or any(not isinstance(item, int) or isinstance(item, bool) or item <= 0 for item in pending):
                     raise ValueError
             except Exception as exc:
                 raise ValueError("Invalid cursor") from exc
@@ -247,37 +252,43 @@ class FirmBrainService:
                 stamp = str(stamp)
             return (stamp, str(item.get("note_id") or item.get("id") or ""), str(item.get("field") or item.get("event_type") or ""))
 
-        legacy = self._legacy_signals_since(caller, limit=2**31-1)["signals"]
-        if legacy_after:
-            legacy = [item for item in legacy if (item["timestamp"], item["note_id"], item["field"]) > tuple(legacy_after)]
+        legacy = [item for item in self._legacy_signals_since(caller, limit=2**31-1)["signals"] if (item["note_id"], item["field"]) not in legacy_seen]
         if as_of:
             legacy = [item for item in legacy if _instant(item["timestamp"]) <= instant]
-        rows = [row for row in self.index.list_signals(0, 2**31-1) if row["id"] > durable_after]
-        visible = {item["id"]: item for item in self._durable_signals_since(caller, {"after": durable_after, "pending": []}, limit=2**31-1, instant=instant)["signals"]}
-        offered = []
-        for row in rows:
-            if row["id"] not in visible:
-                stamp = row.get("occurred_at") or row.get("created_at")
-                if stamp and _instant(stamp) > instant:
-                    break
-                continue
-            offered.append(visible[row["id"]])
+        durable = self._durable_signals_since(caller, {"after": durable_after, "pending": pending}, limit=2**31-1, instant=instant)
+        offered = durable["signals"]
         signal_take = min(len(offered), limit)
-        note_take = min(len(legacy), limit - signal_take) if legacy else 0
+        note_take = min(len(legacy), max(0, limit - signal_take))
         if note_take + signal_take < limit:
             signal_take = min(len(offered), limit - note_take)
         page = [*legacy[:note_take], *offered[:signal_take]]
-        next_legacy = legacy_after
-        if note_take:
-            last = legacy[note_take - 1]
-            next_legacy = (last["timestamp"], last["note_id"], last["field"])
-        watermark = offered[signal_take - 1]["id"] if signal_take else durable_after
-        state = {"legacy_after": list(next_legacy) if next_legacy else None, "durable_after": watermark}
-        has_more = note_take < len(legacy) or signal_take < len(offered) or any(
-            (row.get("occurred_at") or row.get("created_at")) and _instant(row.get("occurred_at") or row.get("created_at")) > instant
-            for row in rows if row["id"] > watermark
-        )
-        next_cursor = "v5:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
+        for item in legacy[:note_take]:
+            legacy_seen.add((item["note_id"], item["field"]))
+        delivered_ids = {item["id"] for item in offered[:signal_take]}
+        next_pending = []
+        watermark = durable_after
+        visible_ids = {item["id"] for item in offered}
+        for row in self.index.list_signals(0, 2**31-1):
+            if row["id"] <= durable_after and row["id"] not in pending:
+                continue
+            stamp = row.get("occurred_at") or row.get("created_at")
+            future = False
+            try:
+                future = bool(stamp) and _instant(stamp) > instant
+            except (ValueError, TypeError):
+                future = False
+            if future:
+                if self._signal_visible(caller, row, datetime.max.replace(tzinfo=timezone.utc)):
+                    next_pending.append(row["id"])
+                continue
+            if row["id"] in delivered_ids or row["id"] not in visible_ids:
+                watermark = max(watermark, row["id"])
+                continue
+            break
+        next_pending = [item for item in next_pending if item > watermark or item not in delivered_ids]
+        state = {"legacy_seen": [list(item) for item in sorted(legacy_seen)], "durable_after": watermark, "pending": sorted(set(next_pending))}
+        has_more = note_take < len(legacy) or signal_take < len(offered)
+        next_cursor = "v6:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
         return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
 
     def _durable_signals_since(self, caller, cursor, *, limit, instant):
@@ -453,10 +464,9 @@ class FirmBrainService:
                 note_id = self._vault_playbook(caller, item["key"], item.get("version"))["citation"]["note_id"]
             except NotFoundError:
                 return
-        if self.index.get_end_record(note_id):
-            return
         root = Path(self.index.get_vault_root()).resolve()
-        if any(event["note_id"] == note_id for event in read_end_records(root)):
+        existing = self.index.get_end_record(note_id)
+        if existing and _instant(existing["recorded_until"]) <= datetime.now(timezone.utc) and _instant(existing["valid_to"]) <= datetime.now(timezone.utc):
             return
         note = self.index.get_note(note_id) or {}
         now = datetime.now(timezone.utc).isoformat()
@@ -466,8 +476,17 @@ class FirmBrainService:
                  "collection": note.get("collection") or item["collection"], "zones": note.get("zones") or item["zones"],
                  "classification": note.get("classification") or item["classification"],
                  "approval_status": note.get("approval_status") or "approved"}
-        write_end_record(root, event)
-        self.index.record_end_record(event)
+        ledger = root / ".kognos" / "end-records"
+        path = ledger / (__import__("hashlib").sha256(note_id.encode()).hexdigest() + ".md")
+        if path.exists():
+            path.write_text(__import__("json").dumps(event, sort_keys=True) + "\n")
+            if hasattr(self.index, "replace_end_record"):
+                self.index.replace_end_record(event)
+            else:
+                self.index.record_end_record(event)
+        else:
+            write_end_record(root, event)
+            self.index.record_end_record(event)
 
     def submit_playbook_for_review(self, caller, key, version):
         return self._transition_playbook(caller, key, version, "draft", "review")

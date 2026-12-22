@@ -362,7 +362,7 @@ class FakeNeo4jDriver:
                 if n.get(start) and _instant(n[start]) > _instant(point): return False
                 if n.get(end) and _instant(point) >= _instant(n[end]): return False
             if n.get('expires_at') and _instant(n['expires_at']) <= datetime.now(timezone.utc): return False
-            if n.get('run_id') is not None and n.get('expires_at') is None and n.get('source_ref') is None and n.get('verifier') is None and n.get('knowledge_lead_approval') is None: return False
+            if n.get('run_id') not in (None, '') and not n.get('expires_at') and not n.get('source_ref') and not n.get('verifier') and not n.get('knowledge_lead_approval'): return False
             return True
         if 'properties(n) AS note' in cypher:
             return [{'note': n.copy()} for n in sorted(self.notes.values(), key=lambda n: n['note_id']) if allowed(n)][:params['limit']]

@@ -103,7 +103,7 @@ A supplied content hash is metadata; when absent Kognos calculates a SHA-256 has
 
 ## Access, time and write-back
 
-Collection and zone entitlements, approval status, and document and section classification ceilings constrain retrieval. Empty collection or zone entitlements fail closed. Valid and recorded time each default to the current instant; explicit as-of values support historical queries. Signals paginate with a cursor. These controls depend on a trusted caller context and do not replace authentication at the proxy.
+Ordinary notes in the playbooks collection cannot be added or superseded through the service. A closure time may be up to five minutes before the call completes. Collection and zone entitlements, approval status, and document and section classification ceilings constrain retrieval. Empty collection or zone entitlements fail closed. Valid and recorded time each default to the current instant; explicit as-of values support historical queries. Signals paginate with a cursor. These controls depend on a trusted caller context and do not replace authentication at the proxy.
 
 | Tier | Intended gate |
 | --- | --- |
