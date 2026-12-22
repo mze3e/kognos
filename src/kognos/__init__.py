@@ -5,7 +5,7 @@ Part of the Kognita ecosystem. This is an early alpha scaffold.
 
 from __future__ import annotations
 
-__version__ = "0.0.1"
+__version__ = "0.1.0"
 
 NAME = "Kognos"
 STATUS = "early alpha"

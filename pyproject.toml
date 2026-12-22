@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "kognos"
-version = "0.0.1"
+version = "0.1.0"
 description = "Governed knowledge and context layer for AI agents. Markdown vault in Git, zero-Docker embedded SQLite index, and Kognita-enforced MCP access."
 readme = "README.md"
 requires-python = ">=3.12"

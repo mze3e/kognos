@@ -1,6 +1,6 @@
 # Kognos
 
-**Governed knowledge and context for AI agents.** Kognos is the Company Brain data plane in the Kognita family. Kognibase is its canonical Git-versioned Markdown vault; Kognita governs access and Kontexa runs agents. The Python package is early alpha, version 0.0.1.
+**Governed knowledge and context for AI agents.** Kognos is the Company Brain data plane in the Kognita family. Kognibase is its canonical Git-versioned Markdown vault; Kognita governs access and Kontexa runs agents. The Python package is early alpha, version 0.1.0.
 
 Step 1 provides a stdlib-only, zero-Docker SQLite index with FTS5 search, cosine vectors, catalog filters and typed wikilink traversal. Sections can have stricter classifications than their documents. Both valid and recorded time are supported. Indexes can be rebuilt from the vault.
 
