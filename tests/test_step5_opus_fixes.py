@@ -1794,3 +1794,34 @@ def test_alternating_note_scopes_have_compact_recoverable_cursor(tmp_path):
         assert service.list_signals_since(wider, second['cursor'])['signals'] == []
     finally:
         index.close()
+
+
+def test_alternating_due_and_current_signals_keep_cursor_bounded(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    import time
+    from kognos import FirmBrainService, SqliteIndex
+    index = SqliteIndex(tmp_path / 'db')
+    try:
+        service = FirmBrainService(index)
+        caller = _caller()
+        due = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+        for i in range(500):
+            service.emit_signal(caller, f"due{i}", {"i": i}, "policies", ["advisory"], occurred_at=due)
+            service.emit_signal(caller, f"now{i}", {"i": i}, "policies", ["advisory"])
+        first = service.list_signals_since(caller, limit=1000)
+        assert len(first["signals"]) == 500
+        assert len(first["cursor"]) < 1000
+        time.sleep(1.2)
+        seen = {item["event_type"] for item in first["signals"]}
+        cursor = first["next_cursor"]
+        for _ in range(20):
+            page = service.list_signals_since(caller, cursor, limit=50)
+            assert len(page["cursor"]) < 1000
+            seen.update(item["event_type"] for item in page["signals"])
+            cursor = page["next_cursor"]
+            if not page["has_more"]:
+                break
+        assert seen == {f"due{i}" for i in range(500)} | {f"now{i}" for i in range(500)}
+        assert service.list_signals_since(caller, cursor)["signals"] == []
+    finally:
+        index.close()

@@ -22,7 +22,10 @@ from .models import CallerContext, CatalogFilter, TruthMapEntry, classification_
 from .writeback import decide, validate_tier, end_times
 
 
-def _ranges(values):
+_MAX_BITMAP_BYTES = 1 << 20  # 1 MiB decoded, far above any legitimate deferred window.
+
+
+def _pack_ranges(values):
     result = []
     for value in sorted(set(values)):
         if result and value == result[-1][1] + 1:
@@ -32,7 +35,43 @@ def _ranges(values):
     return result
 
 
+def _pack_bitmap(values, lo):
+    hi = max(values)
+    bitmap = bytearray((hi - lo + 7) // 8)
+    for value in values:
+        idx = value - lo - 1
+        bitmap[idx // 8] |= 1 << (idx % 8)
+    return {"lo": lo, "bits": base64.urlsafe_b64encode(bytes(bitmap)).decode()}
+
+
+def _ranges(values):
+    """Encode a (possibly scattered) id set as whichever of range-pairs or a
+    bitmap serializes smaller, so a cursor stays bounded even when deferred
+    ids do not form long contiguous runs (e.g. alternating due/not-due)."""
+    values = set(values)
+    if not values:
+        return []
+    pairs = _pack_ranges(values)
+    if len(pairs) <= 32:
+        return pairs
+    bitmap = _pack_bitmap(values, min(values) - 1)
+    if len(json.dumps(bitmap, separators=(",", ":"))) < len(json.dumps(pairs, separators=(",", ":"))):
+        return bitmap
+    return pairs
+
+
 def _validate_ranges(ranges, after):
+    if isinstance(ranges, dict):
+        if (set(ranges) != {"lo", "bits"} or not isinstance(ranges["lo"], int) or isinstance(ranges["lo"], bool)
+                or ranges["lo"] < 0 or ranges["lo"] > after or not isinstance(ranges["bits"], str)):
+            raise ValueError("Invalid cursor")
+        try:
+            raw = base64.urlsafe_b64decode(ranges["bits"].encode())
+        except Exception as exc:
+            raise ValueError("Invalid cursor") from exc
+        if len(raw) > _MAX_BITMAP_BYTES:
+            raise ValueError("Invalid cursor")
+        return ranges
     if not isinstance(ranges, list):
         raise ValueError("Invalid cursor")
     previous = 0
@@ -45,7 +84,20 @@ def _validate_ranges(ranges, after):
     return ranges
 
 
+def _copy_ranges(ranges):
+    return dict(ranges) if isinstance(ranges, dict) else [pair[:] for pair in ranges]
+
+
 def _in_ranges(value, ranges):
+    if isinstance(ranges, dict):
+        idx = value - ranges["lo"] - 1
+        if idx < 0:
+            return False
+        byte_index, bit_index = divmod(idx, 8)
+        raw = base64.urlsafe_b64decode(ranges["bits"].encode())
+        if byte_index >= len(raw):
+            return False
+        return bool(raw[byte_index] & (1 << bit_index))
     position = bisect_right(ranges, [value, float("inf")]) - 1
     return position >= 0 and value <= ranges[position][1]
 
@@ -402,7 +454,7 @@ class FirmBrainService:
         pending = []
         ranges = []
         if isinstance(cursor, dict) and "scopes" in cursor:
-            scopes = {key: [value[0], [pair[:] for pair in value[1]]] for key, value in cursor["scopes"].items()}
+            scopes = {key: [value[0], _copy_ranges(value[1])] for key, value in cursor["scopes"].items()}
             visible = []
             has_more = False
             rows = self.index.list_signals(0, 2**31-1)
