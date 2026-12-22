@@ -26,10 +26,11 @@ def test_catalog_filters(setup):
 
 def test_graph_traversal(setup):
     _, index, _ = setup
-    assert {n.note_id for n in index.neighbours('a', max_hops=1)} == {'b', 'old'}
-    assert {n.note_id for n in index.neighbours('a', max_hops=3)} == {'b', 'c', 'old'}
-    assert {n.note_id for n in index.neighbours('a', relation='related')} == {'b'}
-    assert {n.note_id for n in index.neighbours('b', max_hops=1, direction='in')} == {'a'}
+    filters = CatalogFilter(max_classification="internal", allow_drafts=True)
+    assert {n.note_id for n in index.neighbours('a', max_hops=1, filters=filters)} == {'b'}
+    assert {n.note_id for n in index.neighbours('a', max_hops=3, filters=filters)} == {'b', 'c'}
+    assert {n.note_id for n in index.neighbours('a', relation='related', filters=filters)} == {'b'}
+    assert {n.note_id for n in index.neighbours('b', max_hops=1, direction='in', filters=filters)} == {'a'}
     with pytest.raises(ValueError):
         index.neighbours('a', direction='invalid')
 

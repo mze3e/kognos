@@ -118,36 +118,38 @@ class FakePostgresConnection:
         self.calls = []
         self.closed = False
         self.db.executescript('''
-        CREATE TABLE kognos_notes (note_id text primary key, path text, title text, ontology_class text, collection text, classification text, zones text, owner text, source_ref text, approval_status text, retention_date text, supersedes text, content_hash text, valid_from text, valid_to text, recorded_at text, recorded_until text, playbook_key text, version text, published_at text, body text, raw_text text);
-        CREATE TABLE kognos_sections (note_id text, anchor text, heading text, level integer, classification text, body text, primary key(note_id,anchor));
-        CREATE TABLE kognos_edges (source_id text, target_id text, relation text, classification text, anchor text, primary key(source_id,target_id,relation,anchor));
-        CREATE TABLE kognos_vectors (note_id text, anchor text, embedding text, dimensions integer, model_signature text, primary key(note_id,anchor));
-        CREATE TABLE kognos_meta (key text primary key, value text);
+        CREATE TABLE kognos_notes (graph_name text not null, note_id text, path text, title text, ontology_class text, collection text, classification text, zones text, owner text, source_ref text, approval_status text, retention_date text, supersedes text, content_hash text, valid_from text, valid_to text, recorded_at text, recorded_until text, playbook_key text, version text, published_at text, body text, raw_text text, indexed_at text, primary key(graph_name,note_id));
+        CREATE TABLE kognos_sections (graph_name text not null, note_id text, anchor text, heading text, level integer, classification text, body text, position integer, primary key(graph_name,note_id,anchor));
+        CREATE TABLE kognos_edges (graph_name text not null, source_id text, target_id text, relation text, classification text, anchor text, primary key(graph_name,source_id,target_id,relation,anchor));
+        CREATE TABLE kognos_vectors (graph_name text not null, note_id text, anchor text, embedding text, dimensions integer, model_signature text, primary key(graph_name,note_id,anchor));
+        CREATE TABLE kognos_meta (graph_name text not null, key text, value text, primary key(graph_name,key));
+        CREATE TABLE kognos_signals (id integer primary key autoincrement, graph_name text not null, event_type text, payload text, created_at text);
+        CREATE TABLE kognos_proposals (proposal_id text, graph_name text not null, kind text, payload text, submitted_by text, status text, created_at text, primary key(graph_name,proposal_id));
         ''')
 
     def execute(self, sql, params=()):
         import json
         import math
         self.calls.append((sql, params))
-        if sql.startswith(('CREATE ', 'SELECT ag_catalog.create_graph', 'SELECT * FROM ag_catalog.cypher')):
+        if sql.startswith(('CREATE ', 'LOAD ', 'SET search_path', 'SELECT ag_catalog.create_graph', 'SELECT * FROM ag_catalog.cypher')):
             return self.db.execute('SELECT 1 WHERE 0')
         if 'to_tsvector' in sql or '<=>' in sql:
             rows = self.db.execute('''SELECT n.note_id,n.path,s.anchor,n.title,s.classification,n.content_hash,s.body,s.heading,v.embedding
-                FROM kognos_notes n JOIN kognos_sections s ON s.note_id=n.note_id
-                LEFT JOIN kognos_vectors v ON v.note_id=s.note_id AND v.anchor=s.anchor''').fetchall()
+                FROM kognos_notes n JOIN kognos_sections s ON s.graph_name=n.graph_name AND s.note_id=n.note_id
+                LEFT JOIN kognos_vectors v ON v.graph_name=s.graph_name AND v.note_id=s.note_id AND v.anchor=s.anchor WHERE n.graph_name=?''', (params[1],)).fetchall()
             hits = []
             for *record, heading, embedding in rows:
                 if 'to_tsvector' in sql:
-                    terms = params[0].lower().split()
+                    terms = [term.strip() for term in params[0].lower().split('|')]
                     text = (record[3] + ' ' + heading + ' ' + record[6]).lower()
-                    if not terms or not all(t in text for t in terms): continue
-                    score = 1.0
+                    if not terms or not any(t in text for t in terms): continue
+                    score = sum(1 + text.count(t) for t in terms if t in text)
                 else:
                     if embedding is None: continue
                     v, q = json.loads(embedding), json.loads(params[0])
                     denom = math.sqrt(sum(x*x for x in v) * sum(x*x for x in q))
                     score = sum(a*b for a,b in zip(v,q))/denom if denom else 0
-                    if score <= 0 or score < params[3]: continue
+                    if score <= 0 or score < params[4]: continue
                 hits.append((*record, score))
             hits.sort(key=lambda r: (-r[-1], r[0], r[2]))
             class Results:
@@ -160,10 +162,12 @@ class FakePostgresConnection:
             rows = cur.fetchall()
             class Results:
                 def fetchall(self): return [r[:6] + (json.loads(r[6]),) + r[7:] for r in rows]
+                def fetchone(self): return self.fetchall()[0] if rows else None
             return Results()
         return cur
 
     def commit(self): self.db.commit()
+    def rollback(self): self.db.rollback()
     def close(self):
         self.closed = True
         self.db.close()
@@ -249,6 +253,9 @@ class FakeNeo4jDriver:
         self.sections = {}
         self.edges = []
         self.closed = False
+        self.signals = []
+        self.meta = {}
+        self.proposals = []
 
     def session(self, database=None):
         return self
@@ -256,42 +263,82 @@ class FakeNeo4jDriver:
     def __enter__(self): return self
     def __exit__(self, *args): pass
     def close(self): self.closed = True
+    def begin_transaction(self):
+        import copy
+        self._snapshot = copy.deepcopy((self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals))
+        return self
+    def commit(self): self._snapshot = None
+    def rollback(self):
+        self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals = self._snapshot
+        self._snapshot = None
 
     def run(self, cypher, params):
         import math
         from kognos.vault import _instant
         self.calls.append((cypher, params.copy()))
+        namespace = params['index_id']
+        # Keep the original simple keys for the default namespace.
+        def key(note_id): return note_id if namespace == 'kognos_default' else (namespace, note_id)
+        def owns(n): return n.get('index_id', 'kognos_default') == namespace
+        def clean(props): return {k: v for k, v in props.items() if v is not None}
+        if cypher.startswith('CREATE CONSTRAINT'): return []
+        if cypher.startswith('MERGE (m:KognosMeta'):
+            if 'signal_sequence' in cypher:
+                ident = self.meta.get((namespace, 'signal_sequence'), 0) + 1
+                self.meta[(namespace, 'signal_sequence')] = ident
+                self.signals.append(dict(index_id=namespace, id=ident, event_type=params['event_type'], payload=params['payload'], created_at=params['created_at']))
+                return [{'id': ident}]
+            self.meta[(namespace, params['key'])] = params['value']; return []
+        if cypher.startswith('CREATE (p:KognosProposal'):
+            self.proposals.append(clean(params)); return [{'id': params['proposal_id']}]
+        if 'MATCH (m:KognosMeta' in cypher:
+            return [dict(key=k[1], value=v) for k, v in self.meta.items() if k[0] == namespace]
+        if 'MATCH (s:KognosSignal' in cypher:
+            return [{'item': s.copy()} for s in self.signals if s['index_id'] == namespace and s['id'] > params['after_id']][:params['limit']]
+        if cypher.startswith('MATCH (s:KognosSection') and 'DETACH DELETE s' in cypher:
+            self.sections = {k: v for k, v in self.sections.items() if not owns(v)}; return []
+        if cypher.startswith('MATCH (n:KognosNote') and 'DETACH DELETE n' in cypher:
+            self.notes = {k: v for k, v in self.notes.items() if not owns(v)}
+            self.edges = [(src, e) for src, e in self.edges if e.get('index_id', 'kognos_default') != namespace]; return []
         if 'size(s.embedding) AS dimensions' in cypher:
             for section in self.sections.values():
-                if section.get('embedding') is not None:
+                if owns(section) and section.get('embedding') is not None:
                     return [dict(dimensions=len(section['embedding']), model_signature=section.get('model_signature'))]
             return []
-        if cypher.startswith('MERGE (n:Note'):
-            note_id = params['note_id']
-            self.notes[note_id] = dict(params['props'])
+        if cypher.startswith('MERGE (n:KognosNote'):
+            note_id = key(params['note_id'])
+            self.notes[note_id] = clean(params['props'])
             self.sections = {k: v for k, v in self.sections.items() if k[0] != note_id}
-            self.sections.update({(note_id, s['anchor']): dict(s) for s in params['sections']})
+            self.sections.update({(note_id, s['anchor']): clean(s) for s in params['sections']})
             self.edges = [e for e in self.edges if e[0] != note_id]
-            self.edges.extend((note_id, dict(e)) for e in params['edges'])
+            self.edges.extend((note_id, {**e, 'index_id': namespace, 'target': key(e['target'])}) for e in params['edges'])
             return [{'note_id': note_id}]
-        if 'DETACH DELETE n, s RETURN existed' in cypher:
-            note_id = params['note_id']
+        if 'RETURN existed' in cypher:
+            note_id = key(params['note_id'])
             if note_id not in self.notes: return []
-            del self.notes[note_id]
+            existed = self.notes[note_id].get('indexed', False)
+            self.notes[note_id] = dict(index_id=namespace, note_id=params['note_id'], indexed=False)
             self.sections = {k: v for k, v in self.sections.items() if k[0] != note_id}
-            self.edges = [(src, e) for src, e in self.edges if src != note_id and e['target'] != note_id]
-            return [{'existed': True}]
+            self.edges = [(src, e) for src, e in self.edges if src != note_id]
+            return [{'existed': existed}]
         if cypher.startswith('MATCH (n) WHERE'):
             self.notes.clear(); self.sections.clear(); self.edges.clear()
             return []
         if 'AS note_count' in cypher:
-            return [dict(note_count=len(self.notes), section_count=len(self.sections), edge_count=len(self.edges), vector_count=sum(s.get('embedding') is not None for s in self.sections.values()))]
+            return [dict(note_count=sum(owns(n) and n.get('indexed', False) for n in self.notes.values()), section_count=sum(owns(s) for s in self.sections.values()), edge_count=sum(e.get('index_id') == namespace for _, e in self.edges), vector_count=sum(owns(s) and s.get('embedding') is not None for s in self.sections.values()))]
+        if 'RETURN properties(n) AS item' in cypher:
+            return [{'item': n.copy()} for n in self.notes.values() if owns(n) and n.get('indexed') and (('note_id' not in params or n['note_id'] == params['note_id']) and ("ontology_class = 'Signal'" not in cypher or n.get('ontology_class') == 'Signal'))]
+        if 'RETURN properties(s) AS item' in cypher:
+            return [{'item': s.copy()} for s in self.sections.values() if owns(s) and s['note_id'] == params['note_id'] and (params['anchor'] is None or s['anchor'] == params['anchor'])]
+        if 'n.content_hash AS content_hash' in cypher and 'n.note_id AS note_id' in cypher and 's.anchor' not in cypher:
+            return [dict(note_id=n['note_id'], content_hash=n['content_hash']) for n in self.notes.values() if owns(n) and n.get('indexed')]
         def allowed(n):
+            if not owns(n) or not n.get('indexed'): return False
             if params['collections'] is not None and n['collection'] not in params['collections']: return False
-            if params['zones'] is not None and not set(n['zones']).intersection(params['zones']): return False
+            if params['zones'] is not None and not set(n.get('zones', [])).intersection(params['zones']): return False
             if n['classification'] not in params['classifications'] or n['approval_status'] not in params['statuses']: return False
-            if params['owner'] is not None and n['owner'] != params['owner']: return False
-            if params['ontology_class'] is not None and n['ontology_class'] != params['ontology_class']: return False
+            if params['owner'] is not None and n.get('owner') != params['owner']: return False
+            if params['ontology_class'] is not None and n.get('ontology_class') != params['ontology_class']: return False
             for start, end, point in [('valid_from', 'valid_to', params['valid']), ('recorded_at', 'recorded_until', params['recorded'])]:
                 if n.get(start) and _instant(n[start]) > _instant(point): return False
                 if n.get(end) and _instant(point) >= _instant(n[end]): return False
@@ -310,8 +357,8 @@ class FakeNeo4jDriver:
             if not allowed(n) or s['classification'] not in params['classifications']: continue
             if 'terms' in params:
                 text = (n['title'] + ' ' + s['heading'] + ' ' + s['body']).lower()
-                if not all(t in text for t in params['terms']): continue
-                score = 1.0
+                if not any(t in text for t in params['terms']): continue
+                score = sum(text.count(t) for t in params['terms'])
             else:
                 v = s.get('embedding')
                 if v is None: continue

@@ -9,14 +9,13 @@ import base64
 import json
 import math
 import re
-import sqlite3
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict
 from datetime import datetime, timezone
 from typing import Any
 
-from .index import SqliteIndex, check_fts5_available
+from .index import IndexBackend
 from .vault import _instant
 from .models import CallerContext, CatalogFilter, TruthMapEntry, classification_at_most
 
@@ -28,7 +27,7 @@ class ProposeLockedError(AccessDeniedError): pass
 
 
 class FirmBrainService:
-    def __init__(self, index: SqliteIndex, *, truth_map: list[TruthMapEntry] | None = None, propose_locked: bool = False):
+    def __init__(self, index: IndexBackend, *, truth_map: list[TruthMapEntry] | None = None, propose_locked: bool = False):
         self.index = index
         self.truth_map = truth_map
         self.propose_locked = propose_locked
@@ -86,7 +85,7 @@ class FirmBrainService:
             if record is None:
                 passages.pop()
                 continue
-            citation = {key: record[key] for key in ("note_id", "path", "title", "content_hash", "source_ref", "approval_status", "valid_from", "valid_to", "recorded_at", "recorded_until")}
+            citation = {key: record.get(key) for key in ("note_id", "path", "title", "content_hash", "source_ref", "approval_status", "valid_from", "valid_to", "recorded_at", "recorded_until")}
             citation.update(anchor=hit.anchor, section=hit.anchor, classification=hit.classification, snippet=hit.body, score=passage["score"], score_type="rrf", score_breakdown=entry["breakdown"])
             citations.append(citation)
         result: dict[str, Any] = {"purpose": purpose, "passages": passages, "citations": citations}
@@ -117,7 +116,7 @@ class FirmBrainService:
         return {"answerable": True, "owner": matches[0]["owner"]} if matches else {"answerable": False, "owner": ""}
 
     def _sections(self, note_id: str, caller: CallerContext) -> list[dict]:
-        return [dict(r) for r in self.index.conn.execute("SELECT * FROM sections WHERE note_id=? ORDER BY rowid", (note_id,)) if classification_at_most(r["classification"], caller.max_classification)]
+        return [r for r in self.index.get_sections(note_id) if classification_at_most(r["classification"], caller.max_classification)]
 
     @staticmethod
     def _render(sections: list[dict]) -> str:
@@ -137,7 +136,7 @@ class FirmBrainService:
                 if not sections: raise NotFoundError("Passage unavailable")
             return {"note_id": r["note_id"], "path": r["path"], "content_hash": r["content_hash"], "sections": sections, "body": self._render(sections)}
         if not query: raise ValueError("A grep query is required")
-        if len(query) > 256 or re.search(r"\([^)]*[+*][^)]*\)[+*{]", query):
+        if len(query) > 256 or re.search(r"[+*{?]", query):
             raise ValueError("Unsafe grep expression")
         try:
             pattern = re.compile(query)
@@ -158,9 +157,8 @@ class FirmBrainService:
         f = self._filter(caller)
         # Signals include ended records, so catalog scope is checked at each event time.
         records = []
-        for row in self.index.conn.execute("SELECT * FROM notes"):
-            r = dict(row)
-            zones = [x[0] for x in self.index.conn.execute("SELECT zone FROM note_zones WHERE note_id=?", (r["note_id"],))]
+        for r in self.index.list_signal_notes():
+            zones = r["zones"]
             if r["collection"] not in f.collections or not set(zones).intersection(f.zones): continue
             if not classification_at_most(r["classification"], f.max_classification): continue
             if r["approval_status"] not in (["approved", "draft", "in_review"] if f.allow_drafts else ["approved"]): continue
@@ -189,21 +187,11 @@ class FirmBrainService:
         if kind not in ("working", "relationship", "institutional", "verified_fact") or not isinstance(payload, dict) or not payload:
             raise ValueError("Invalid proposal")
         proposal_id = str(uuid.uuid4())
-        with self.index.conn:
-            self.index.conn.execute("INSERT INTO proposals VALUES (?,?,?,?,?)", (proposal_id, caller.caller_id, kind, json.dumps(payload), datetime.now(timezone.utc).isoformat()))
+        self.index.record_proposal(proposal_id, kind, payload, caller.caller_id)
         return {"proposalId": proposal_id}
 
     def health(self, caller: CallerContext | None = None) -> dict:
-        fts = check_fts5_available()
-        conn = self.index.conn
-        metadata = dict(conn.execute("SELECT key,value FROM metadata"))
-        try:
-            self.index.validate_embedding_provider()
-            vector_ok = True
-        except ValueError:
-            vector_ok = False
-        summary = json.loads(metadata["last_sync_summary"]) if metadata.get("last_sync_summary") else None
-        return {"status": "ok" if fts and vector_ok and not (summary and summary.get("failed")) else "degraded", "fts5_available": fts, "sqlite_version": sqlite3.sqlite_version, "note_count": conn.execute("SELECT count(*) FROM notes").fetchone()[0], "section_count": conn.execute("SELECT count(*) FROM sections").fetchone()[0], "edge_count": conn.execute("SELECT count(*) FROM edges").fetchone()[0], "last_indexed_at": metadata.get("last_indexed_at"), "backend": "sqlite",  "vector_count": conn.execute("SELECT count(*) FROM vectors").fetchone()[0], "last_sync_summary": {k: (len(v) if isinstance(v, list) else v) for k, v in summary.items()} if summary else None}
+        return self.index.stats()
 
 
 KognosService = FirmBrainService
@@ -218,7 +206,7 @@ _nullable = {"type": ["string", "null"]}
 MCP_TOOLS = [
     {"name": "whoami", "inputSchema": _schema({})},
     {"name": "get_truth_map", "inputSchema": _schema({})},
-    {"name": "get_context_pack", "inputSchema": _schema({"purpose": _string, "entity": _nullable, "query": _nullable, "query_vector": {"type": ["array", "null"], "items": {"type": "number"}}, "limit": {"type": "integer", "minimum": 1}, "as_of_valid": _nullable, "as_of_recorded": _nullable, "rrf_k": {"type": "number", "minimum": 0}, "text_weight": {"type": "number", "minimum": 0}, "vector_weight": {"type": "number", "minimum": 0}}, ["purpose"])},
+    {"name": "get_context_pack", "inputSchema": _schema({"purpose": _string, "entity": _nullable, "query": _nullable, "query_vector": {"type": ["array", "null"], "items": {"type": "number"}}, "limit": {"type": "integer", "minimum": 1}, "as_of_valid": _nullable, "as_of_recorded": _nullable, "rrf_k": {"type": "number", "minimum": 0}, "text_weight": {"type": "number", "minimum": 0}, "vector_weight": {"type": "number", "minimum": 0}, "depth": {"type": "integer", "minimum": 1, "maximum": 5}, "link_types": {"oneOf": [{"type": "string"}, {"type": "array", "items": {"type": "string"}}]}, "direction": {"type": "string", "enum": ["out", "in", "both"]}}, ["purpose"])},
     {"name": "get_playbook", "inputSchema": _schema({"key": _string}, ["key"])},
     {"name": "resolve_source", "inputSchema": _schema({"question_class": _string}, ["question_class"])},
     {"name": "get_passage", "inputSchema": _schema({"ref": _string, "mode": {"type": "string", "enum": ["read", "grep"]}, "query": _nullable, "as_of_valid": _nullable, "as_of_recorded": _nullable}, ["ref"])},

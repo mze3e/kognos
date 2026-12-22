@@ -93,14 +93,14 @@ def test_ingestion_and_cli(tmp_path, custom, capsys):
     registry, queue = EntityRegistry(db), ReviewQueue(db)
     registry.create("Alex", "Person", actor="admin", reason="test", collection="docs", zones=["team"], classification="internal")
     pipeline = IngestionPipeline(custom, registry, queue)
-    deep = pipeline.ingest(note, "deep", extraction={"entities": [entity(properties={})]})
+    deep = pipeline.ingest(note, "deep", extraction={"entities": [entity(properties={})]}, submitted_by="analyst")
     assert deep.approval_status == "in_review" and not deep.report.conforms
     assert deep.front_matter.valid_from == "2020-01-01"
     medium = pipeline.ingest(note, "medium")
     assert medium.links[0]["wikilink"]
     light = pipeline.ingest(note, "light")
     assert "Project" in light.tags[0]["ontology_classes"]
-    verified = pipeline.ingest(note, "deep", extraction={"entities": [entity()]}, verified=True, verifier="reviewer", source_ref="evidence")
+    verified = pipeline.ingest(note, "deep", extraction={"entities": [entity()]}, verified=True, verifier="reviewer", source_ref="evidence", submitted_by="analyst")
     assert verified.report.conforms and verified.approval_status == "draft"
     registry.close()
     queue.close()

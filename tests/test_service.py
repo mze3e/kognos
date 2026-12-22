@@ -99,7 +99,7 @@ def test_health_and_dispatch(setup, monkeypatch):
     _, index, caller = setup
     service = FirmBrainService(index)
     assert service.health()['fts5_available']
-    monkeypatch.setattr('kognos.service.check_fts5_available', lambda: False)
+    monkeypatch.setattr('kognos.index.check_fts5_available', lambda: False)
     assert service.health()['status'] == 'degraded'
     assert len(MCP_TOOLS) == 9 and all(t['description'] for t in MCP_TOOLS)
     assert dispatch_mcp_tool(service, caller, 'whoami', {})['caller_id'] == 'agent'

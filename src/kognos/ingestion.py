@@ -93,7 +93,7 @@ class IngestionPipeline:
             return result
         if note.front_matter.approval_status == "withdrawn" or not is_active_at(note):
             raise ValueError("Cannot ingest inactive or withdrawn note")
-        if verified and (not verifier or not verifier.strip() or not source_ref or not source_ref.strip()):
+        if verified and (not verifier or not verifier.strip() or not source_ref or not source_ref.strip() or not isinstance(submitted_by, str) or not submitted_by.strip() or verifier.strip() == submitted_by.strip()):
             raise ValueError("Verified ingestion requires verifier and source reference")
         if extraction is None and self.extractor and getattr(self.extractor, "is_local", False) is not True:
             ceiling = self.remote_max_classification
@@ -113,9 +113,14 @@ class IngestionPipeline:
             if isinstance(props, dict) and isinstance(props.get("name"), list) and len(props["name"]) == 1:
                 props["name"] = props["name"][0]
             entity["resolution"] = {"status": "unmatched", "entity_id": None, "candidates": []}
+            anchor = entity.get("anchor")
+            matching_section = next((s for s in note.sections if s.anchor == anchor), None)
+            if anchor is not None and matching_section is None:
+                report.add("ontology", "anchor", "Unknown section anchor", entity.get("id"), note.note_id)
+            source_classification = matching_section.classification if matching_section else max([note.front_matter.classification, *(s.classification for s in note.sections)], key=classification_rank)
             # Extraction cannot lower the source document's effective classification.
             try:
-                if classification_rank(entity.get("classification", "")) < classification_rank(next((s.classification for s in note.sections if s.anchor == entity.get("anchor")), note.front_matter.classification)):
+                if classification_rank(entity.get("classification", "")) < classification_rank(source_classification):
                     report.add("ontology", "classification", "Entity classification is below its source", entity.get("id"), note.note_id)
             except (ValueError, TypeError):
                 pass
@@ -123,7 +128,7 @@ class IngestionPipeline:
             report.violations.extend(er.violations)
             name = entity.get("properties", {}).get("name") if isinstance(entity.get("properties"), dict) else None
             if isinstance(name, str):
-                resolution = self.registry.resolve(name, entity.get("ontology_class") if isinstance(entity.get("ontology_class"), str) else None, collection=note.front_matter.collection, zones=note.front_matter.zones, max_classification=next((s.classification for s in note.sections if s.anchor == entity.get("anchor")), note.front_matter.classification))
+                resolution = self.registry.resolve(name, entity.get("ontology_class") if isinstance(entity.get("ontology_class"), str) else None, collection=note.front_matter.collection, zones=note.front_matter.zones, max_classification=source_classification)
                 entity["resolution"] = {"status": resolution.status, "entity_id": resolution.entity_id, "candidates": list(resolution.candidates)}
                 if resolution.status == "ambiguous":
                     report.add("resolution", "name", "Ambiguous entity match", entity.get("id"), note.note_id)

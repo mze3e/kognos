@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
@@ -27,7 +29,10 @@ AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(n.recorded_until
 class Neo4jIndexBackend:
     def __init__(self, uri: str | None = None, auth: tuple[str, str] | None = None,
                  database: str | None = None, driver: Any | None = None,
-                 embedder: Any | None = None):
+                 embedder: Any | None = None, index_id: str = "kognos_default"):
+        if not isinstance(index_id, str) or not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_-]{0,62}", index_id): raise ValueError("Invalid index_id")
+        self.index_id = index_id
+        self._tx = None
         self._owned = driver is None
         if driver is None:
             try:
@@ -41,8 +46,29 @@ class Neo4jIndexBackend:
         self.remote_max_classification = None
 
     def _run(self, query, params=None):
+        params = {**(params or {}), 'index_id': self.index_id}
+        if self._tx is not None: return [dict(row) for row in self._tx.run(query, params)]
         with self.driver.session(database=self.database) as session:
-            return [dict(row) for row in session.run(query, params or {})]
+            return [dict(row) for row in session.run(query, params)]
+
+    def ensure_schema(self):
+        self._run('CREATE CONSTRAINT kognos_note_identity IF NOT EXISTS FOR (n:KognosNote) REQUIRE (n.index_id, n.note_id) IS UNIQUE')
+        self._run('CREATE CONSTRAINT kognos_section_identity IF NOT EXISTS FOR (s:KognosSection) REQUIRE (s.index_id, s.note_id, s.anchor) IS UNIQUE')
+        self._run('CREATE CONSTRAINT kognos_meta_identity IF NOT EXISTS FOR (m:KognosMeta) REQUIRE (m.index_id, m.key) IS UNIQUE')
+
+    def _transaction(self, action):
+        with self.driver.session(database=self.database) as session:
+            tx = session.begin_transaction()
+            self._tx = tx
+            try:
+                result = action()
+                tx.commit()
+                return result
+            except Exception:
+                tx.rollback()
+                raise
+            finally:
+                self._tx = None
 
     @staticmethod
     def _vector(vector, dimensions=None):
@@ -59,7 +85,7 @@ class Neo4jIndexBackend:
         return json.dumps([p.model_name, p.dimensions]) if p else None
 
     def _stored_vector_info(self):
-        rows = self._run('MATCH (s:Section) WHERE s.embedding IS NOT NULL RETURN size(s.embedding) AS dimensions, s.model_signature AS model_signature LIMIT 1')
+        rows = self._run('MATCH (s:KognosSection {index_id: $index_id}) WHERE s.embedding IS NOT NULL RETURN size(s.embedding) AS dimensions, s.model_signature AS model_signature LIMIT 1')
         return (rows[0]['dimensions'], rows[0]['model_signature']) if rows else None
 
     def validate_embedding_provider(self):
@@ -94,33 +120,39 @@ class Neo4jIndexBackend:
         f = note.front_matter
         fields = ('ontology_class', 'collection', 'classification', 'zones', 'owner', 'source_ref', 'approval_status', 'retention_date', 'supersedes', 'valid_from', 'valid_to', 'recorded_at', 'recorded_until', 'playbook_key', 'version', 'published_at')
         props = {k: getattr(f, k) for k in fields}
-        props.update(note_id=note.note_id, path=str(note.path), title=f.title or note.note_id,
+        for key in ('valid_from', 'valid_to', 'recorded_at', 'recorded_until', 'retention_date', 'published_at'):
+            if props[key]: props[key] = _instant(props[key]).isoformat()
+        props.update(index_id=self.index_id, note_id=note.note_id, path=str(note.path), title=f.title or note.note_id,
                      content_hash=note.content_hash, body=note.body, raw_text=note.raw_text, indexed=True)
-        sections = [dict(note_id=note.note_id, anchor=s.anchor, heading=s.heading, level=s.level,
+        sections = [dict(index_id=self.index_id, position=i, note_id=note.note_id, anchor=s.anchor, heading=s.heading, level=s.level,
                          classification=s.classification, body=s.body, embedding=prepared.get(s.anchor),
-                         model_signature=signature if s.anchor in prepared else None) for s in note.sections]
+                         model_signature=signature if s.anchor in prepared else None) for i, s in enumerate(note.sections)]
         edges = [(l.target, l.relation, s.anchor, s.classification) for s in note.sections for l in extract_links(s.body, note.note_id)]
         if f.supersedes:
             edges.extend((l.target, l.relation, '__preamble__', f.classification) for l in extract_links('', note.note_id, f.supersedes))
         edge_data = [dict(target=t, link_type=r, anchor=a, classification=c) for t, r, a, c in sorted(set(edges))]
         # One write query keeps replacing a note's sections and outgoing edges atomic.
-        self._run('''MERGE (n:Note {note_id: $note_id}) SET n = $props
-WITH n OPTIONAL MATCH (n)-[:HAS_SECTION]->(old:Section)
+        self._run('''MERGE (n:KognosNote {index_id: $index_id, note_id: $note_id}) SET n = $props
+WITH n OPTIONAL MATCH (n)-[:HAS_SECTION]->(old:KognosSection {index_id: $index_id})
 WITH n, collect(old) AS old_sections
 FOREACH (s IN old_sections | DETACH DELETE s)
-WITH n OPTIONAL MATCH (n)-[old_edge:LINKS_TO]->()
+WITH n OPTIONAL MATCH (n)-[old_edge:LINKS_TO]->(:KognosNote {index_id: $index_id})
 WITH n, collect(old_edge) AS old_edges
 FOREACH (e IN old_edges | DELETE e)
 WITH n
-CALL { WITH n UNWIND $sections AS section MERGE (s:Section {note_id: section.note_id, anchor: section.anchor}) SET s = section MERGE (n)-[:HAS_SECTION]->(s) RETURN count(*) AS section_count }
-CALL { WITH n UNWIND $edges AS edge MERGE (target:Note {note_id: edge.target}) MERGE (n)-[e:LINKS_TO {link_type: edge.link_type, anchor: edge.anchor}]->(target) SET e.classification = edge.classification RETURN count(*) AS edge_count }
+CALL { WITH n UNWIND $sections AS section MERGE (s:KognosSection {index_id: $index_id, note_id: section.note_id, anchor: section.anchor}) SET s = section MERGE (n)-[:HAS_SECTION]->(s) RETURN count(*) AS section_count }
+CALL { WITH n UNWIND $edges AS edge MERGE (target:KognosNote {index_id: $index_id, note_id: edge.target}) MERGE (n)-[e:LINKS_TO {link_type: edge.link_type, anchor: edge.anchor}]->(target) SET e.classification = edge.classification RETURN count(*) AS edge_count }
 RETURN n.note_id AS note_id''', dict(note_id=note.note_id, props=props, sections=sections, edges=edge_data))
 
     def remove_note(self, note_id):
-        rows = self._run('''MATCH (n:Note {note_id: $note_id})
+        rows = self._run('''MATCH (n:KognosNote {index_id: $index_id, note_id: $note_id})
 WITH n, coalesce(n.indexed, false) AS existed
-OPTIONAL MATCH (n)-[:HAS_SECTION]->(s:Section)
-DETACH DELETE n, s RETURN existed''', {'note_id': note_id})
+OPTIONAL MATCH (n)-[:HAS_SECTION]->(s:KognosSection {index_id: $index_id})
+WITH n, existed, collect(s) AS sections
+FOREACH (s IN sections | DETACH DELETE s)
+WITH n, existed OPTIONAL MATCH (n)-[e:LINKS_TO]->(:KognosNote {index_id: $index_id})
+WITH n, existed, collect(e) AS edges FOREACH (e IN edges | DELETE e)
+SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed''', {'note_id': note_id})
         return bool(rows and rows[0]['existed'])
 
     @staticmethod
@@ -138,16 +170,20 @@ DETACH DELETE n, s RETURN existed''', {'note_id': note_id})
         p = self._params(filters)
         if p['collections'] == [] or p['zones'] == [] or limit <= 0: return []
         p['limit'] = limit
-        rows = self._run('MATCH (n:Note) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note ORDER BY n.note_id LIMIT $limit', p)
-        return [dict(r['note']) for r in rows]
+        rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note ORDER BY n.note_id LIMIT $limit', p)
+        defaults = dict.fromkeys(('valid_from', 'valid_to', 'recorded_at', 'recorded_until',
+                                  'retention_date', 'source_ref', 'supersedes', 'content_hash',
+                                  'playbook_key', 'version', 'published_at', 'owner',
+                                  'ontology_class', 'collection', 'classification', 'approval_status', 'path', 'title', 'body', 'raw_text'))
+        return [{**defaults, 'zones': [], **dict(r['note'])} for r in rows]
 
     def search_text(self, query, filters=None, limit=10):
         p = self._params(filters)
         if not query.strip() or limit <= 0 or p['collections'] == [] or p['zones'] == []: return []
-        p.update(terms=query.lower().split(), limit=limit)
-        rows = self._run('''MATCH (n:Note)-[:HAS_SECTION]->(s:Section) WHERE n.indexed = true AND ''' + _SCOPE + '''
-AND s.classification IN $classifications AND all(term IN $terms WHERE toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')) CONTAINS term)
-RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, 1.0 AS score ORDER BY score DESC, note_id, anchor LIMIT $limit''', p)
+        p.update(terms=re.findall(r'\w+', query.lower()), limit=limit)
+        rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[:HAS_SECTION]->(s:KognosSection {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
+AND s.classification IN $classifications AND any(term IN $terms WHERE toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')) CONTAINS term)
+RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, reduce(score = 0, term IN $terms | score + size(split(toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')), term)) - 1) * 1.0 AS score ORDER BY score DESC, note_id, anchor LIMIT $limit''', p)
         return [SearchHit(**r) for r in rows]
 
     def search_vector(self, vector, filters=None, limit=10, min_score=0.0, model_signature=None):
@@ -159,7 +195,7 @@ RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS titl
         p = self._params(filters)
         if limit <= 0 or not any(v) or p['collections'] == [] or p['zones'] == []: return []
         p.update(vector=v, min_score=min_score, limit=limit)
-        rows = self._run('''MATCH (n:Note)-[:HAS_SECTION]->(s:Section) WHERE n.indexed = true AND ''' + _SCOPE + '''
+        rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[:HAS_SECTION]->(s:KognosSection {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
 AND s.classification IN $classifications AND s.embedding IS NOT NULL
 WITH n, s, reduce(dot = 0.0, i IN range(0, size($vector)-1) | dot + $vector[i] * s.embedding[i]) AS dot,
 reduce(a = 0.0, x IN $vector | a + x*x) AS qnorm, reduce(a = 0.0, x IN s.embedding | a + x*x) AS snorm
@@ -168,17 +204,21 @@ WITH n, s, dot / sqrt(qnorm * snorm) AS score WHERE score > 0 AND score >= $min_
 RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, score ORDER BY score DESC, note_id, anchor LIMIT $limit''', p)
         return [SearchHit(**r) for r in rows]
 
-    def neighbours(self, note_id, max_hops=1, depth=None, filters=None, direction='out', link_types=None):
+    def neighbours(self, note_id, max_hops=1, depth=None, filters=None, direction='out', link_types=None, relation=None):
+        if relation is not None:
+            selected = {link_types} if isinstance(link_types, str) else set(link_types) if link_types is not None else None
+            link_types = [relation] if selected is None or relation in selected else []
+        if isinstance(link_types, str): link_types = [link_types]
         hops = max_hops if depth is None else depth
         if not isinstance(hops, int) or isinstance(hops, bool) or not 1 <= hops <= 5 or direction not in ('out', 'in', 'both'): raise ValueError('Invalid traversal parameters')
-        p = self._params(filters)
+        p = self._params(filters if filters is not None else CatalogFilter(max_classification='public'))
         if p['collections'] == [] or p['zones'] == []: return []
         p.update(note_id=note_id, link_types=link_types)
         # Fetch only authorized endpoints and edges; breadth-first traversal enforces
         # cycle safety and the depth bound without interpolating path lengths.
-        rows = self._run('''MATCH (n:Note)-[e:LINKS_TO]->(m:Note) WHERE n.indexed = true AND ''' + _SCOPE + '''
+        rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[e:LINKS_TO]->(m:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
 AND e.classification IN $classifications AND ($link_types IS NULL OR e.link_type IN $link_types)
-WITH n, e, m MATCH (n2:Note) WHERE n2 = m AND n2.indexed = true AND ''' + _SCOPE.replace('n.', 'n2.') + '''
+WITH n, e, m MATCH (n2:KognosNote {index_id: $index_id}) WHERE n2 = m AND n2.indexed = true AND ''' + _SCOPE.replace('n.', 'n2.') + '''
 RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge ORDER BY n.note_id, n2.note_id, e.link_type, e.anchor''', p)
         arcs = {}
         for row in rows:
@@ -191,28 +231,107 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge 
             node, path, edges, citations = queue.popleft()
             if len(edges) >= hops: continue
             for target, edge, source in sorted(arcs.get(node, []), key=lambda x: (x[0], x[1]['relation'], x[1]['anchor'] or '')):
-                if target in seen: continue
+                if target in path: continue
+                first_visit = target not in seen
                 seen.add(target)
                 newpath, newedges = path + [target], edges + [edge]
-                newcitations = citations + [dict(note_id=source['note_id'], title=source['title'], content_hash=source['content_hash'], section_anchor=edge['anchor'], classification=edge['classification'])]
+                front = edge['relation'] == 'supersedes' and edge['anchor'] == '__preamble__'
+                citation = {k: source.get(k) for k in ('note_id', 'path', 'title', 'content_hash', 'source_ref', 'approval_status', 'valid_from', 'valid_to', 'recorded_at', 'recorded_until')}
+                citation.update(section_anchor=None if front else edge['anchor'], source_kind='front_matter' if front else 'section', classification=edge['classification'])
+                newcitations = citations + [citation]
                 result.append(NeighbourHit(target, node, edge['relation'], len(newedges), newpath, newedges, newcitations))
-                queue.append((target, newpath, newedges, newcitations))
+                if first_visit: queue.append((target, newpath, newedges, newcitations))
         return result
 
     def rebuild_from_vault(self, vault_path):
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         notes = [load_note(path, root) for path in vault_paths(root)]
-        self._run('MATCH (n) WHERE n:Note OR n:Section DETACH DELETE n')
-        for note in notes: self.index_note(note)
-        return len(notes)
+        def rebuild():
+            self._run('MATCH (s:KognosSection {index_id: $index_id}) DETACH DELETE s')
+            self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
+            for note in notes: self.index_note(note)
+            return len(notes)
+        return self._transaction(rebuild)
 
     def health(self):
-        rows = self._run('''CALL { MATCH (n:Note) WHERE n.indexed = true RETURN count(n) AS note_count }
-CALL { MATCH (s:Section) RETURN count(s) AS section_count, count(s.embedding) AS vector_count }
-CALL { MATCH (:Note)-[e:LINKS_TO]->(:Note) RETURN count(e) AS edge_count }
+        rows = self._run('''CALL { MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true RETURN count(n) AS note_count }
+CALL { MATCH (s:KognosSection {index_id: $index_id}) RETURN count(s) AS section_count, count(s.embedding) AS vector_count }
+CALL { MATCH (:KognosNote {index_id: $index_id})-[e:LINKS_TO]->(:KognosNote {index_id: $index_id}) RETURN count(e) AS edge_count }
 RETURN note_count, section_count, edge_count, vector_count''')
         return dict(backend='neo4j', status='ok', **rows[0])
+
+    @staticmethod
+    def _note_defaults(note):
+        fields = ('valid_from valid_to recorded_at recorded_until supersedes retention_date source_ref content_hash playbook_key version published_at owner title ontology_class collection classification approval_status body raw_text path').split()
+        return {**dict.fromkeys(fields), 'zones': [], **dict(note)}
+
+    def get_note(self, note_id):
+        rows = self._run('MATCH (n:KognosNote {index_id: $index_id, note_id: $note_id}) WHERE n.indexed = true RETURN properties(n) AS item', {'note_id': note_id})
+        return self._note_defaults(rows[0]['item']) if rows else None
+
+    def get_sections(self, note_id, anchor=None):
+        rows = self._run('MATCH (s:KognosSection {index_id: $index_id, note_id: $note_id}) WHERE $anchor IS NULL OR s.anchor = $anchor RETURN properties(s) AS item ORDER BY s.position', {'note_id': note_id, 'anchor': anchor})
+        return [dict(r['item']) for r in rows]
+
+    def list_signal_notes(self):
+        rows = self._run("MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND n.ontology_class = 'Signal' RETURN properties(n) AS item ORDER BY n.note_id")
+        return [self._note_defaults(r['item']) for r in rows]
+
+    def list_signals(self, after_id=0, limit=50):
+        rows = self._run('MATCH (s:KognosSignal {index_id: $index_id}) WHERE s.id > $after_id RETURN properties(s) AS item ORDER BY s.id LIMIT $limit', {'after_id': after_id, 'limit': limit})
+        return [{**r['item'], 'payload': json.loads(r['item']['payload'])} for r in rows]
+
+    def record_signal(self, event_type, payload):
+        rows = self._run('''MERGE (m:KognosMeta {index_id: $index_id, key: 'signal_sequence'})
+ON CREATE SET m.value = 0 SET m.value = m.value + 1
+CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_type, payload: $payload, created_at: $created_at}) RETURN s.id AS id''', {'event_type': event_type, 'payload': json.dumps(payload), 'created_at': datetime.now(timezone.utc).isoformat()})
+        return rows[0]['id']
+
+    def record_proposal(self, proposal_id, kind, payload, submitted_by, status='pending'):
+        if status != 'pending': raise ValueError('The proposals table only supports pending proposals')
+        item = dict(proposal_id=proposal_id, kind=kind, payload=payload, submitted_by=submitted_by, status=status, created_at=datetime.now(timezone.utc).isoformat())
+        self._run('CREATE (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id, kind: $kind, payload: $payload, submitted_by: $submitted_by, status: $status, created_at: $created_at}) RETURN p.proposal_id AS id', {**item, 'payload': json.dumps(payload)})
+        return item
+
+    def stats(self):
+        result = self.health()
+        rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
+        meta = {r['key']: r['value'] for r in rows}
+        summary = json.loads(meta['last_sync_summary']) if meta.get('last_sync_summary') else None
+        try: self.validate_embedding_provider()
+        except ValueError: result['status'] = 'degraded'
+        if summary and summary.get('failed'): result['status'] = 'degraded'
+        result.update(fts5_available=False, backend_name='neo4j', last_indexed_at=meta.get('last_indexed_at'), last_sync_summary={k: len(v) if isinstance(v, list) else v for k, v in summary.items()} if summary else None)
+        return result
+
+    def sync_vault(self, vault_root):
+        root = Path(vault_root).resolve()
+        if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
+        start = time.perf_counter()
+        def sync():
+            rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
+            meta = {r['key']: r['value'] for r in rows}
+            if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
+            self.validate_embedding_provider()
+            rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true RETURN n.note_id AS note_id, n.content_hash AS content_hash')
+            existing = {r['note_id']: r['content_hash'] for r in rows}
+            paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
+            summary = dict(added=0, updated=0, removed=0, unchanged=0, failed=[])
+            for note_id in sorted(existing.keys() - paths.keys()):
+                self.remove_note(note_id); summary['removed'] += 1
+            for note_id, path in paths.items():
+                note = load_note(path, root)
+                if existing.get(note_id) == note.content_hash: summary['unchanged'] += 1
+                else:
+                    self.index_note(note); summary['updated' if note_id in existing else 'added'] += 1
+            summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
+            for key, value in [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
+                self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': key, 'value': value})
+            return summary
+        return self._transaction(sync)
+
+    incremental_index = sync_vault
 
     def close(self):
         if self._owned: self.driver.close()
