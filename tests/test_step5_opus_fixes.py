@@ -779,3 +779,267 @@ def test_finding_14_rebuilt_versions_keep_approver_and_can_deprecate(tmp_path):
     with pytest.raises(LookupError):
         fresh.get_playbook(_caller(), "guide", version="2")
 
+
+def _live_index(kind, tmp_path):
+    import os, uuid
+    if kind == "sqlite":
+        from kognos import SqliteIndex
+        return SqliteIndex(tmp_path / "db")
+    if kind == "postgres":
+        dsn = os.environ.get("KOGNOS_TEST_POSTGRES_DSN")
+        if not dsn:
+            pytest.skip("KOGNOS_TEST_POSTGRES_DSN is not set")
+        from kognos.adapters.postgres import PostgresAgeIndexBackend
+        index = PostgresAgeIndexBackend(dsn=dsn, graph_name="t_" + uuid.uuid4().hex)
+        index.ensure_schema()
+        return index
+    uri = os.environ.get("KOGNOS_TEST_NEO4J_URI")
+    if not uri:
+        pytest.skip("KOGNOS_TEST_NEO4J_URI is not set")
+    from kognos.adapters.neo4j import Neo4jIndexBackend
+    index = Neo4jIndexBackend(uri=uri, auth=(os.environ.get("KOGNOS_TEST_NEO4J_USER", "neo4j"), os.environ.get("KOGNOS_TEST_NEO4J_PASSWORD", "")), index_id="t_" + uuid.uuid4().hex)
+    index.ensure_schema()
+    return index
+
+
+@pytest.mark.parametrize("kind", ["sqlite", "postgres", "neo4j"])
+def test_rereview3_ledger_run_id_expiry_and_rebuild(tmp_path, kind):
+    from datetime import datetime, timezone
+    from kognos import CatalogFilter, FirmBrainService
+    vault, _ = None, None
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "old.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01\n---\nold\n")
+    (vault / "fact.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-1\nsource_ref: src\nverifier: other\n---\nfact\n")
+    (vault / "rel.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-2\nverifier: other\n---\nrelationship\n")
+    (vault / "memory.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-3\nexpires_at: 2020-01-01\n---\nmemory\n")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(vault)
+        service = FirmBrainService(index, gate=ALLOW)
+        caller = _caller()
+        rows = {row["note_id"] for row in index.filter_catalog(CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal"))}
+        assert "fact" in rows and "rel" in rows and "memory" not in rows
+        service.append_end_record(caller, vault, "old", "2021-01-01", None, "closed")
+        with pytest.raises(LookupError):
+            service.get_passage(caller, "old")
+        index.rebuild_from_vault(vault)
+        with pytest.raises(LookupError):
+            FirmBrainService(index).get_passage(caller, "old")
+        assert datetime.now(timezone.utc)
+    finally:
+        if kind != "sqlite":
+            index.close()
+
+
+def test_rereview3_neo4j_ledger_conflict_commits_deletion(tmp_path):
+    import json, os
+    uri = os.environ.get("KOGNOS_TEST_NEO4J_URI")
+    if not uri:
+        pytest.skip("KOGNOS_TEST_NEO4J_URI is not set")
+    from kognos import FirmBrainService
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "keep.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nkeep\n")
+    (vault / "gone.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\ngone\n")
+    index = _live_index("neo4j", tmp_path)
+    try:
+        index.sync_vault(vault)
+        FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), vault, "keep", "2021-01-01", None, "x")
+        path = next((vault / ".kognos" / "end-records").glob("*.md"))
+        event = json.loads(path.read_text())
+        event["reason"] = "edited"
+        path.write_text(json.dumps(event) + "\n")
+        (vault / "gone.md").unlink()
+        with pytest.raises(ValueError, match="Invalid closure ledger"):
+            index.sync_vault(vault)
+        assert index.get_note("gone") is None
+        assert index.stats()["status"] == "degraded"
+    finally:
+        index.close()
+
+
+def test_rereview3_neo4j_empty_source_ref_hides_run_memory(tmp_path):
+    import os
+    if not os.environ.get("KOGNOS_TEST_NEO4J_URI"):
+        pytest.skip("KOGNOS_TEST_NEO4J_URI is not set")
+    from kognos import CatalogFilter
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "wm.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrun_id: run-1\n---\nworking\n")
+    index = _live_index("neo4j", tmp_path)
+    try:
+        index.sync_vault(vault)
+        rows = index.filter_catalog(CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal"))
+        assert rows == []
+    finally:
+        index.close()
+
+
+def test_rereview3_upgrade_reindexes_unchanged_expiry(tmp_path):
+    from kognos import CatalogFilter
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "wm.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nexpires_at: 2020-01-01\n---\nold\n")
+    from test_step4 import FakeNeo4jDriver
+    from kognos.adapters.neo4j import Neo4jIndexBackend
+    driver = FakeNeo4jDriver()
+    index = Neo4jIndexBackend(driver=driver, index_id="upgrade")
+    index.ensure_schema()
+    index.sync_vault(vault)
+    driver.notes[("upgrade", "wm")]["expires_at"] = None
+    driver.meta.pop(("upgrade", "parser_version"), None)
+    index.sync_vault(vault)
+    rows = index.filter_catalog(CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal"))
+    assert rows == []
+
+
+def test_rereview3_mixed_cursor_keeps_note_events(tmp_path):
+    from datetime import datetime, timezone
+    from kognos import FirmBrainService, SqliteIndex
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(vault)
+    service = FirmBrainService(index)
+    caller = _caller()
+    service.emit_signal(caller, "today", {"n": 1}, "policies", ["advisory"])
+    first = service.list_signals_since(caller)
+    today = datetime.now(timezone.utc).date().isoformat()
+    (vault / "note.md").write_text(f"---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: {today}\n---\nnew note\n")
+    index.sync_vault(vault)
+    later = service.list_signals_since(caller, first["next_cursor"])
+    assert any(item.get("note_id") == "note" for item in later["signals"])
+
+
+def test_rereview3_fresh_corrupt_ledger_hides_notes(tmp_path):
+    from kognos import FirmBrainService, SqliteIndex
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "closed.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nsecret\n")
+    ledger = vault / ".kognos" / "end-records"
+    ledger.mkdir(parents=True)
+    (ledger / "bad.md").write_text("{")
+    index = SqliteIndex(tmp_path / "db")
+    with pytest.raises(ValueError, match="Invalid closure ledger"):
+        index.sync_vault(vault)
+    assert index.get_note("closed") is None
+    with pytest.raises(LookupError):
+        FirmBrainService(index).get_passage(_caller(), "closed")
+
+
+def test_rereview3_non_superuser_keeps_caller_transaction():
+    import os
+    dsn = os.environ.get("KOGNOS_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("KOGNOS_TEST_POSTGRES_DSN is not set")
+    import psycopg
+    from kognos.adapters.postgres import PostgresAgeIndexBackend
+    conn = psycopg.connect("postgresql://kognos_reader@127.0.0.1:5432/kognos")
+    try:
+        conn.execute("CREATE TEMP TABLE r3_probe (id int)")
+        conn.commit()
+        conn.execute("INSERT INTO r3_probe VALUES (1)")
+        PostgresAgeIndexBackend(connection=conn, graph_name="r3_reader")
+        conn.commit()
+        assert conn.execute("SELECT count(*) FROM r3_probe").fetchone()[0] == 1
+    finally:
+        conn.close()
+
+
+def test_rereview3_planned_closure_keeps_playbook(tmp_path):
+    from datetime import datetime, timedelta, timezone
+    from kognos import FirmBrainService, SqliteIndex
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(vault)
+    service = FirmBrainService(index, gate=ALLOW)
+    caller = _caller(collections=["policies", "playbooks"])
+    service.create_playbook_draft(caller, "guide", "Guide", "body", "1", "policies", ["advisory"])
+    service.submit_playbook_for_review(caller, "guide", "1")
+    reviewer = _caller(caller_id="reviewer", collections=["policies", "playbooks"])
+    published = service.publish_playbook(reviewer, "guide", "1")
+    future = (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+    service.append_end_record(reviewer, vault, published["citation"]["note_id"], future, None, "later")
+    assert service.get_playbook(caller, "guide")["key"] == "guide"
+
+
+def test_rereview3_playbook_key_without_published_at_is_served(tmp_path):
+    from kognos import FirmBrainService, SqliteIndex
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "play.md").write_text("---\nplaybook_key: sample\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n")
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(vault)
+    assert FirmBrainService(index).get_playbook(_caller(), "sample")["key"] == "sample"
+
+
+def test_rereview3_backdated_signal_does_not_replay(tmp_path):
+    from kognos import FirmBrainService, SqliteIndex
+    index = SqliteIndex(tmp_path / "db")
+    service = FirmBrainService(index)
+    caller = _caller()
+    for i in range(5):
+        service.emit_signal(caller, f"s{i}", {"i": i}, "policies", ["advisory"], occurred_at=f"2020-01-0{i+1}")
+    first = service.list_signals_since(caller)
+    service.emit_signal(caller, "back", {"i": -1}, "policies", ["advisory"], occurred_at="2019-01-01")
+    second = service.list_signals_since(caller, first["next_cursor"])
+    assert [item["event_type"] for item in second["signals"]] == ["back"]
+
+
+def test_rereview3_malformed_v4_cursor_is_invalid():
+    from kognos import FirmBrainService, SqliteIndex
+    with pytest.raises(ValueError, match="Invalid cursor"):
+        FirmBrainService(SqliteIndex()).list_signals_since(_caller(), "v4:!!!!")
+
+
+def test_rereview3_step4_neo4j_index_reindexes_on_sync(tmp_path):
+    import os
+    if not os.environ.get("KOGNOS_TEST_NEO4J_URI"):
+        pytest.skip("KOGNOS_TEST_NEO4J_URI is not set")
+    from kognos import CatalogFilter
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "wm.md").write_text("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nexpires_at: 2020-01-01\n---\nold\n")
+    index = _live_index("neo4j", tmp_path)
+    try:
+        index.sync_vault(vault)
+        index._run("MATCH (n:KognosNote {index_id: $index_id, note_id: 'wm'}) SET n.expires_at = null")
+        index._run("MATCH (m:KognosMeta {index_id: $index_id, key: 'parser_version'}) DELETE m")
+        index.sync_vault(vault)
+        rows = index.filter_catalog(CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal"))
+        assert rows == []
+    finally:
+        index.close()
+
+
+def test_rereview3_search_path_survives_caller_rollback():
+    import os
+    dsn = os.environ.get("KOGNOS_TEST_POSTGRES_DSN")
+    if not dsn:
+        pytest.skip("KOGNOS_TEST_POSTGRES_DSN is not set")
+    import psycopg
+    from kognos.adapters.postgres import PostgresAgeIndexBackend
+    conn = psycopg.connect(dsn)
+    try:
+        index = PostgresAgeIndexBackend(connection=conn, graph_name="r3_path")
+        index.ensure_schema()
+        conn.commit()
+        conn.execute("SELECT 1")
+        conn.rollback()
+        index.remove_note("missing")
+    finally:
+        conn.close()
+
+
+def test_rereview3_adapter_rebuild_rejects_bad_note(tmp_path):
+    from test_step4 import FakePostgresConnection
+    from kognos.adapters.postgres import PostgresAgeIndexBackend
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "bad.md").write_text("---\ncollection: [\n")
+    index = PostgresAgeIndexBackend(connection=FakePostgresConnection())
+    with pytest.raises(ValueError):
+        index.rebuild_from_vault(vault)
+

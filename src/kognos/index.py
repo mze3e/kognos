@@ -16,7 +16,7 @@ from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
 from .vault import _instant, load_note, vault_paths, extract_links, read_end_records
 
-PARSER_VERSION = "5"
+PARSER_VERSION = "6"
 
 
 def check_fts5_available() -> bool:
@@ -364,6 +364,9 @@ class SqliteIndex:
                 self._remove(note_id)
                 summary["removed"] += 1
             for note_id, path in paths.items():
+                if ledger_conflict:
+                    summary["unchanged"] += 1
+                    continue
                 old = existing.get(note_id)
                 try:
                     data = path.read_bytes()
@@ -429,7 +432,7 @@ class SqliteIndex:
             extra = parse_front_matter(d["raw_text"])[0]
             expiry = extra.get("expires_at")
             try:
-                if extra.get("run_id") and not expiry and not extra.get("source_ref"): continue
+                if extra.get("run_id") and not expiry and not extra.get("source_ref") and not extra.get("verifier") and not extra.get("knowledge_lead_approval"): continue
                 if expiry and _instant(expiry) <= now: continue
             except (ValueError, TypeError):
                 continue

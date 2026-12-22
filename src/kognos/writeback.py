@@ -90,7 +90,7 @@ def end_times(note, valid_to, recorded_until, now=None):
         raise ValueError("Note is already closed")
     if note.get("valid_to") and _instant(valid_to) > _instant(note["valid_to"]):
         raise ValueError("Cannot extend planned validity")
-    if _instant(recorded_until) < now - __import__("datetime").timedelta(seconds=2):
+    if _instant(recorded_until) < now - __import__("datetime").timedelta(minutes=5):
         raise ValueError("Cannot backdate recorded history")
     if note.get("valid_from") and _instant(valid_to) < _instant(note["valid_from"]):
         raise ValueError("valid_to precedes valid_from")

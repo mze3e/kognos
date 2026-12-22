@@ -40,12 +40,18 @@ class PostgresAgeIndexBackend:
 
     def _prepare_session(self):
         try:
+            self._execute("SAVEPOINT kognos_session")
             self._execute("LOAD 'age'")
+            self._execute("RELEASE SAVEPOINT kognos_session")
         except Exception:
             try:
-                self.conn.rollback()
+                self._execute("ROLLBACK TO SAVEPOINT kognos_session")
             except Exception:
-                pass
+                if self._owned:
+                    try:
+                        self.conn.rollback()
+                    except Exception:
+                        pass
         self._execute('SET search_path = public, ag_catalog')
         if self._owned:
             try:
@@ -54,6 +60,8 @@ class PostgresAgeIndexBackend:
                 pass
 
     def _execute(self, sql, params=()):
+        if not self._owned and not str(sql).startswith(("SET search_path", "LOAD ", "SAVEPOINT", "RELEASE ", "ROLLBACK ")):
+            self.conn.execute('SET search_path = public, ag_catalog')
         return self.conn.execute(sql, params)
 
     def _commit(self):
@@ -225,7 +233,7 @@ class PostgresAgeIndexBackend:
             extra = parse_front_matter(d['raw_text'])[0]
             expiry = extra.get('expires_at')
             try:
-                if extra.get('run_id') and not expiry and not extra.get('source_ref'): continue
+                if extra.get('run_id') and not expiry and not extra.get('source_ref') and not extra.get('verifier') and not extra.get('knowledge_lead_approval'): continue
                 if expiry and _instant(expiry) <= now: continue
             except (ValueError, TypeError):
                 continue
@@ -313,12 +321,7 @@ class PostgresAgeIndexBackend:
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
-        notes = []
-        for path in vault_paths(root):
-            try:
-                notes.append(load_note(path, root))
-            except Exception:
-                continue
+        notes = [load_note(path, root) for path in vault_paths(root)]
         for table in ('kognos_vectors','kognos_edges','kognos_sections','kognos_notes','kognos_meta','kognos_end_records'):
             self._execute(f'DELETE FROM {table} WHERE graph_name = %s', (self.graph_name,))
         self._cypher('MATCH (n:Note) DETACH DELETE n RETURN count(*)')
@@ -485,19 +488,22 @@ class PostgresAgeIndexBackend:
                 self._remove_note(note_id)
                 summary['removed'] += 1
             for note_id, path in paths.items():
+                if ledger_conflict:
+                    summary['unchanged'] += 1
+                    continue
                 try:
                     note = load_note(path, root)
                 except Exception as exc:
                     self._remove_note(note_id)
                     summary['failed'].append({'path': path.relative_to(root).as_posix(), 'error': str(exc)})
                     continue
-                if existing.get(note_id) == note.content_hash:
+                if existing.get(note_id) == note.content_hash and meta.get('parser_version') == '6':
                     summary['unchanged'] += 1
                 else:
                     self._index_note(note)
                     summary['updated' if note_id in existing else 'added'] += 1
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
-            for key, value in [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
+            for key, value in [('vault_root', str(root)), ('parser_version', '6'), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
                 self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name,key,value))
             self._commit()
             if ledger_conflict:
@@ -513,9 +519,11 @@ class PostgresAgeIndexBackend:
             payload = row.get('payload') if isinstance(row.get('payload'), dict) else {}
             if row.get('event_type') in ('ended', 'superseded') and payload.get('note_id') == event['note_id']:
                 return
-        envelope = {k: event.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
+        note = self.get_note(event['note_id']) or {}
+        envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
         if not envelope.get('occurred_at'):
             envelope['occurred_at'] = event.get('recorded_until')
+        envelope['approval_status'] = envelope.get('approval_status') or 'approved'
         self._execute("INSERT INTO kognos_signals (graph_name,event_type,payload,created_at) VALUES (%s,%s,%s,%s)", (self.graph_name, 'superseded' if event.get('superseding_note_id') else 'ended', json.dumps({'_kognos_signal': envelope, 'data': event}), datetime.now(timezone.utc).isoformat()))
 
     incremental_index = sync_vault

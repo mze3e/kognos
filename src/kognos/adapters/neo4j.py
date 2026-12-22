@@ -24,8 +24,8 @@ AND (n.valid_from IS NULL OR datetime(n.valid_from) <= datetime($valid))
 AND (n.valid_to IS NULL OR datetime($valid) < datetime(n.valid_to))
 AND (n.recorded_at IS NULL OR datetime(n.recorded_at) <= datetime($recorded))
 AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(n.recorded_until))
-AND (n.expires_at IS NULL OR datetime(n.expires_at) > datetime())
-AND (n.run_id IS NULL OR n.expires_at IS NOT NULL OR n.source_ref IS NOT NULL)
+AND (n.expires_at IS NULL OR (n.expires_at =~ '[0-9][0-9][0-9][0-9]-.*' AND datetime(n.expires_at) > datetime()))
+AND (n.run_id IS NULL OR n.run_id = '' OR n.expires_at IS NOT NULL OR (n.source_ref IS NOT NULL AND n.source_ref <> '') OR (n.verifier IS NOT NULL AND n.verifier <> '') OR (n.knowledge_lead_approval IS NOT NULL AND n.knowledge_lead_approval <> ''))
 AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_id}) WHERE datetime($recorded) >= datetime(c.recorded_until) AND datetime($valid) >= datetime(c.valid_to) }"""
 
 
@@ -130,6 +130,10 @@ class Neo4jIndexBackend:
             props['expires_at'] = _instant(f.extra['expires_at']).isoformat()
         if f.extra.get('run_id'):
             props['run_id'] = f.extra['run_id']
+        if f.extra.get('verifier'):
+            props['verifier'] = f.extra['verifier']
+        if f.extra.get('knowledge_lead_approval'):
+            props['knowledge_lead_approval'] = f.extra['knowledge_lead_approval']
         props.update(index_id=self.index_id, note_id=note.note_id, path=str(note.path), title=f.title or note.note_id,
                      content_hash=note.content_hash, body=note.body, raw_text=note.raw_text, indexed=True)
         sections = [dict(index_id=self.index_id, position=i, note_id=note.note_id, anchor=s.anchor, heading=s.heading, level=s.level,
@@ -255,12 +259,7 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge 
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
-        notes = []
-        for path in vault_paths(root):
-            try:
-                notes.append(load_note(path, root))
-            except Exception:
-                continue
+        notes = [load_note(path, root) for path in vault_paths(root)]
         def rebuild():
             self._run('MATCH (s:KognosSection {index_id: $index_id}) DETACH DELETE s')
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
@@ -414,31 +413,37 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             for note_id in sorted(existing.keys() - paths.keys()):
                 self.remove_note(note_id); summary['removed'] += 1
             for note_id, path in paths.items():
+                if ledger_conflict:
+                    summary['unchanged'] += 1
+                    continue
                 try:
                     note = load_note(path, root)
                 except Exception as exc:
                     self.remove_note(note_id)
                     summary['failed'].append({'path': path.relative_to(root).as_posix(), 'error': str(exc)})
                     continue
-                if existing.get(note_id) == note.content_hash: summary['unchanged'] += 1
+                if existing.get(note_id) == note.content_hash and meta.get('parser_version') == '6': summary['unchanged'] += 1
                 else:
                     self.index_note(note); summary['updated' if note_id in existing else 'added'] += 1
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
-            for key, value in [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
+            for key, value in [('vault_root', str(root)), ('parser_version', '6'), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
                 self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': key, 'value': value})
-            if ledger_conflict:
-                raise ValueError('Invalid closure ledger')
             return summary
-        return self._transaction(sync)
+        summary = self._transaction(sync)
+        if ledger_conflict:
+            raise ValueError('Invalid closure ledger')
+        return summary
 
     def _emit_closure_signal(self, event):
         for row in self.list_signals(0, 2**31-1):
             payload = row.get('payload') if isinstance(row.get('payload'), dict) else {}
             if row.get('event_type') in ('ended', 'superseded') and payload.get('note_id') == event['note_id']:
                 return
-        envelope = {k: event.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
+        note = self.get_note(event['note_id']) or {}
+        envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
         if not envelope.get('occurred_at'):
             envelope['occurred_at'] = event.get('recorded_until')
+        envelope['approval_status'] = envelope.get('approval_status') or 'approved'
         self.record_signal('superseded' if event.get('superseding_note_id') else 'ended', {'_kognos_signal': envelope, 'data': event})
 
     incremental_index = sync_vault

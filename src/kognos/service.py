@@ -103,7 +103,7 @@ class FirmBrainService:
     def _vault_playbook(self, caller: CallerContext, key: str, version: str | None = None) -> dict:
         f = self._filter(caller, approval_statuses=["approved"])
         records = self.index.filter_catalog(f, limit=2**31-1)
-        matches = [r for r in records if r.get("playbook_key") == key and r.get("published_at") and (version is None or str(r["version"] or "") == str(version)) and _instant(r["published_at"]) <= datetime.now(timezone.utc)]
+        matches = [r for r in records if r.get("playbook_key") == key and (version is None or str(r["version"] or "") == str(version)) and (not r.get("published_at") or _instant(r["published_at"]) <= datetime.now(timezone.utc))]
         if not matches:
             raise NotFoundError("Playbook unavailable")
         r = max(matches, key=lambda r: (_instant(r["published_at"] or "0001-01-01"), str(r["version"] or "")))
@@ -213,14 +213,17 @@ class FirmBrainService:
         legacy_after = None
         durable_after = 0
         pending = []
-        delivered = set()
-        if isinstance(cursor, str) and cursor.startswith("v4:"):
+        if isinstance(cursor, str) and cursor.startswith(("v4:", "v5:")):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
-                legacy_after = tuple(state["after_key"]) if state.get("after_key") else None
-                durable_after = state.get("seen_max_id") or 0
+                if not isinstance(state, dict):
+                    raise ValueError
+                legacy_after = tuple(state["legacy_after"]) if state.get("legacy_after") else None
+                durable_after = state.get("durable_after") or 0
                 pending = state.get("pending") or []
-                if not isinstance(durable_after, int) or durable_after < 0:
+                if legacy_after is not None and len(legacy_after) != 3:
+                    raise ValueError
+                if not isinstance(durable_after, int) or durable_after < 0 or not isinstance(pending, list):
                     raise ValueError
             except Exception as exc:
                 raise ValueError("Invalid cursor") from exc
@@ -235,35 +238,47 @@ class FirmBrainService:
                 raise ValueError("Invalid cursor") from exc
         elif cursor not in (None, ""):
             raise ValueError("Invalid cursor")
+
         def sort_key(item):
             stamp = item.get("timestamp") or item.get("occurred_at") or item.get("created_at") or ""
             try:
                 stamp = _instant(stamp).isoformat()
             except (ValueError, TypeError):
                 stamp = str(stamp)
-            return (stamp, str(item.get("id") or item.get("note_id") or ""), str(item.get("field") or item.get("event_type") or ""))
+            return (stamp, str(item.get("note_id") or item.get("id") or ""), str(item.get("field") or item.get("event_type") or ""))
 
         legacy = self._legacy_signals_since(caller, limit=2**31-1)["signals"]
+        if legacy_after:
+            legacy = [item for item in legacy if (item["timestamp"], item["note_id"], item["field"]) > tuple(legacy_after)]
         if as_of:
             legacy = [item for item in legacy if _instant(item["timestamp"]) <= instant]
-        durable_page = self._durable_signals_since(caller, 0, limit=2**31-1, instant=instant)
-        merged = sorted([*legacy, *durable_page["signals"]], key=sort_key)
-        after_key = None
-        if isinstance(cursor, str) and cursor.startswith("v4:"):
-            after_key = tuple(state.get("after_key") or []) or None
-        elif legacy_after:
-            after_key = (_instant(legacy_after[0]).isoformat(), str(legacy_after[1]), str(legacy_after[2]))
-        if after_key:
-            merged = [item for item in merged if sort_key(item) > after_key or (item.get("id") or 0) > durable_after]
-        page = merged[:limit]
-        next_key = list(sort_key(page[-1])) if page else (list(after_key) if after_key else None)
-        pending_ids = []
-        if durable_page["next_cursor"].startswith("v2:"):
-            pending_ids = json.loads(base64.urlsafe_b64decode(durable_page["next_cursor"][3:].encode()).decode()).get("pending") or []
-        seen_max = max([durable_after, *(item.get("id") or 0 for item in durable_page["signals"])], default=0)
-        state = {"after_key": next_key, "pending": pending_ids, "seen_max_id": seen_max}
-        next_cursor = "v4:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
-        return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": len(merged) > limit}
+        rows = [row for row in self.index.list_signals(0, 2**31-1) if row["id"] > durable_after]
+        visible = {item["id"]: item for item in self._durable_signals_since(caller, {"after": durable_after, "pending": []}, limit=2**31-1, instant=instant)["signals"]}
+        offered = []
+        for row in rows:
+            if row["id"] not in visible:
+                stamp = row.get("occurred_at") or row.get("created_at")
+                if stamp and _instant(stamp) > instant:
+                    break
+                continue
+            offered.append(visible[row["id"]])
+        signal_take = min(len(offered), limit)
+        note_take = min(len(legacy), limit - signal_take) if legacy else 0
+        if note_take + signal_take < limit:
+            signal_take = min(len(offered), limit - note_take)
+        page = [*legacy[:note_take], *offered[:signal_take]]
+        next_legacy = legacy_after
+        if note_take:
+            last = legacy[note_take - 1]
+            next_legacy = (last["timestamp"], last["note_id"], last["field"])
+        watermark = offered[signal_take - 1]["id"] if signal_take else durable_after
+        state = {"legacy_after": list(next_legacy) if next_legacy else None, "durable_after": watermark}
+        has_more = note_take < len(legacy) or signal_take < len(offered) or any(
+            (row.get("occurred_at") or row.get("created_at")) and _instant(row.get("occurred_at") or row.get("created_at")) > instant
+            for row in rows if row["id"] > watermark
+        )
+        next_cursor = "v5:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
+        return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
 
     def _durable_signals_since(self, caller, cursor, *, limit, instant):
         pending = []
@@ -470,7 +485,8 @@ class FirmBrainService:
             if k != key or (version is not None and v != version) or not self._playbook_allowed(caller, item):
                 continue
             citation = item.get("citation") or {}
-            closed = citation.get("note_id") and hasattr(self.index, "get_end_record") and self.index.get_end_record(citation["note_id"])
+            closure = self.index.get_end_record(citation["note_id"]) if citation.get("note_id") and hasattr(self.index, "get_end_record") else None
+            closed = bool(closure and _instant(closure["recorded_until"]) <= datetime.now(timezone.utc) and _instant(closure["valid_to"]) <= datetime.now(timezone.utc))
             if closed and item["status"] == "published":
                 item = {**item, "status": "deprecated"}
             if item["status"] == "published" and citation.get("note_id") and not any(row["note_id"] == citation["note_id"] for row in self.index.filter_catalog(self._filter(caller, approval_statuses=["approved"]), limit=2**31-1)):
@@ -480,7 +496,8 @@ class FirmBrainService:
         try:
             vault = self._vault_playbook(caller, key, version)
             workflow = self._playbooks().get((key, vault["version"]))
-            closed = self.index.get_end_record(vault["citation"]["note_id"]) if hasattr(self.index, "get_end_record") else None
+            closure = self.index.get_end_record(vault["citation"]["note_id"]) if hasattr(self.index, "get_end_record") else None
+            closed = bool(closure and _instant(closure["recorded_until"]) <= datetime.now(timezone.utc) and _instant(closure["valid_to"]) <= datetime.now(timezone.utc))
             if (not workflow or workflow.get("status") != "deprecated") and not closed:
                 items.append({**vault, "status": "published"})
         except NotFoundError:
@@ -570,6 +587,7 @@ class FirmBrainService:
         self._filter(caller)
         payload = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until,
                    "reason": reason, "supersedes_payload": supersedes_payload}
+        started = datetime.now(timezone.utc)
         decision = decide(self.gate, action="append_end_record", caller=caller, resource=note_id, tier="institutional", payload=payload)
         if not hasattr(self.index, "record_end_record") or not hasattr(self.index, "get_end_record"):
             raise NotImplementedError("Index backend does not support end records")
@@ -588,7 +606,7 @@ class FirmBrainService:
         validate_tier("institutional", {"knowledge_lead_approval": decision.get("knowledge_lead_approval")}, caller.caller_id)
         if self.index.get_end_record(note_id) or any(e["note_id"] == note_id for e in read_end_records(root)):
             raise ValueError("Note is already closed")
-        closed_at = datetime.now(timezone.utc)
+        closed_at = started
         valid_to, recorded_until = end_times(note, valid_to, recorded_until, now=closed_at)
         replacement_path = None
         replacement = None
@@ -630,7 +648,7 @@ class FirmBrainService:
                     raise AccessDeniedError("Replacement introduced playbook publication")
                 if original.front_matter.extra.get("expires_at") and fm.extra.get("expires_at") != original.front_matter.extra.get("expires_at"):
                     raise AccessDeniedError("Replacement dropped expiry")
-                if original.front_matter.retention_date and (not fm.retention_date or _instant(fm.retention_date) != _instant(original.front_matter.retention_date)):
+                if original.front_matter.retention_date and (not fm.retention_date or _instant(fm.retention_date) < _instant(original.front_matter.retention_date)):
                     raise AccessDeniedError("Replacement dropped retention")
                 if fm.collection == "playbooks" or fm.playbook_key:
                     raise AccessDeniedError("Replacement cannot publish a playbook")
