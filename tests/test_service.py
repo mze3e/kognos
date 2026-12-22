@@ -20,6 +20,8 @@ def test_identity_truth_and_source(setup):
 
 def test_context_hybrid_and_redaction(setup):
     vault, index, caller = setup
+    from kognos.embeddings import HashEmbeddingProvider
+    index.embedding_provider = HashEmbeddingProvider(2)
     index.index_note(load_note(vault / 'a.md', vault), [1, 0])
     service = FirmBrainService(index)
     assert service.get_context_pack(caller, 'alpha')['passages']

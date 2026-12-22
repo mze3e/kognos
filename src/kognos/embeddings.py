@@ -16,6 +16,7 @@ class EmbeddingProvider(Protocol):
 
 
 class HashEmbeddingProvider:
+    is_local = True
     def __init__(self, dimensions: int = 256):
         if dimensions < 1:
             raise ValueError("dimensions must be positive")
@@ -38,6 +39,7 @@ class HashEmbeddingProvider:
 
 
 class OpenAIEmbeddingProvider:
+    is_local = False
     def __init__(self, model_name: str = "text-embedding-3-small", dimensions: int = 1536, **client_options):
         self.model_name, self.dimensions, self.client_options = model_name, dimensions, client_options
 
@@ -56,6 +58,7 @@ class OpenAIEmbeddingProvider:
 
 
 class LocalEmbeddingProvider:
+    is_local = True
     def __init__(self, model_name: str, dimensions: int):
         self.model_name, self.dimensions = model_name, dimensions
         self._model = None

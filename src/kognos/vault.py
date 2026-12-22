@@ -94,10 +94,10 @@ def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
     overrides = {s.anchor: s.classification for s in fm.sections}
     result = []
     counts: dict[str, int] = {}
-    heading, level, anchor, content = "", 0, "root", []
+    heading, level, anchor, content = "", 0, "__preamble__", []
     def flush():
         if content or level:
-            result.append(NoteSection(anchor, heading, level, "".join(content).strip(), overrides.get(anchor, fm.classification)))
+            result.append(NoteSection(anchor, heading, level, "".join(content).strip(), max((fm.classification, overrides.get(anchor, fm.classification)), key=classification_rank)))
     for line in body.splitlines(keepends=True):
         match = re.match(r"^(#{1,3})\s+(.+?)\s*#*\s*$", line.rstrip())
         if match:
@@ -126,9 +126,9 @@ def content_hash(text: str) -> str:
     return "sha256:" + hashlib.sha256(text.replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
 
 
-def load_note(path: Path | str, vault_root: Path | str) -> VaultNote:
+def load_note(path: Path | str, vault_root: Path | str, *, data: bytes | None = None) -> VaultNote:
     path, root = Path(path), Path(vault_root)
-    raw = path.read_text(encoding="utf-8")
+    raw = (path.read_bytes() if data is None else data).decode("utf-8")
     data, body = parse_front_matter(raw)
     known = {f.name for f in fields(NoteFrontMatter)} - {"extra"}
     kwargs = {k: v for k, v in data.items() if k in known}
@@ -136,17 +136,29 @@ def load_note(path: Path | str, vault_root: Path | str) -> VaultNote:
     kwargs["zones"] = kwargs.get("zones") or []
     kwargs["extra"] = {k: v for k, v in data.items() if k not in known}
     fm = NoteFrontMatter(**kwargs)
+    for name in ("valid_from", "valid_to", "recorded_at", "recorded_until", "retention_date", "published_at"):
+        value = getattr(fm, name)
+        if value:
+            try:
+                _instant(value)
+            except (ValueError, TypeError) as exc:
+                raise ValueError(f"Invalid {name}: {value}") from exc
     classification_rank(fm.classification)
     for override in fm.sections:
         classification_rank(override.classification)
     note_id = path.relative_to(root).with_suffix("").as_posix()
     digest = fm.content_hash or content_hash(raw)
-    return VaultNote(note_id, path, fm, body, parse_sections(body, fm), extract_links(body, note_id, fm.supersedes), digest, raw)
+    return VaultNote(note_id, path.relative_to(root), fm, body, parse_sections(body, fm), extract_links(body, note_id, fm.supersedes), digest, raw)
+
+
+def vault_paths(root: Path):
+    root = root.resolve()
+    return [p for p in sorted(root.rglob("*.md")) if p.is_file() and p.resolve().is_relative_to(root) and not any(part.startswith(".") for part in p.relative_to(root).parts)]
 
 
 def load_vault(vault_root: Path | str) -> list[VaultNote]:
-    root = Path(vault_root)
-    return [load_note(p, root) for p in sorted(root.rglob("*.md")) if not any(part.startswith(".") for part in p.relative_to(root).parts)]
+    root = Path(vault_root).resolve()
+    return [load_note(p, root) for p in vault_paths(root)]
 
 
 def _instant(value: str | date | datetime) -> datetime:

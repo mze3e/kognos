@@ -53,13 +53,19 @@ class FirmBrainService:
     def get_context_pack(self, caller: CallerContext, purpose: str, entity: str | None = None, *, query: str | None = None, query_vector: Sequence[float] | None = None, limit: int = 10, as_of_valid: str | None = None, as_of_recorded: str | None = None, rrf_k: float = 60, text_weight: float = 1, vector_weight: float = 1) -> dict:
         if limit < 1 or not all(math.isfinite(x) for x in (rrf_k, text_weight, vector_weight)) or rrf_k < 0 or text_weight < 0 or vector_weight < 0:
             raise ValueError("Invalid ranking parameters")
-        f = self._filter(caller, as_of_valid=as_of_valid, as_of_recorded=as_of_recorded)
+        now = datetime.now(timezone.utc).isoformat()
+        f = self._filter(caller, as_of_valid=as_of_valid or now, as_of_recorded=as_of_recorded or now)
+        records = {r["note_id"]: r for r in self.index.filter_catalog(f, limit=2**31-1)}
+        f._catalog_snapshot = records
         text = query or entity or purpose
-        hits = self.index.search_text(text, limit=limit, filters=f) if text_weight else []
+        if vector_weight and hasattr(self.index, "validate_embedding_provider"):
+            self.index.validate_embedding_provider()
+        pool = max(50, 5 * limit)
+        hits = self.index.search_text(text, limit=pool, filters=f) if text_weight else []
         provider = self.index.embedding_provider
         if query_vector is None and provider and vector_weight:
             query_vector = provider.embed_query(text)
-        vector_hits = self.index.search_vector(query_vector, limit=limit, filters=f) if query_vector is not None and vector_weight else []
+        vector_hits = self.index.search_vector(query_vector, limit=pool, filters=f) if query_vector is not None and vector_weight else []
         fused = {}
         for name, ranked, weight in (("text", hits, text_weight), ("vector", vector_hits, vector_weight)):
             for rank, hit in enumerate(ranked, 1):
@@ -67,25 +73,27 @@ class FirmBrainService:
                 contribution = weight / (rrf_k + rank)
                 entry["score"] += contribution
                 entry["breakdown"][name] = {"rank": rank, "raw_score": hit.score, "normalized_score": (1 / (rrf_k + rank)), "weight": weight, "contribution": contribution}
-        records = {r["note_id"]: r for r in self.index.filter_catalog(f, limit=2**31-1)}
         passages, citations = [], []
         for entry in sorted(fused.values(), key=lambda item: (-item["score"], item["hit"].note_id, item["hit"].anchor))[:limit]:
             hit = entry["hit"]
             passage = asdict(hit)
-            # Preserve text-only scores for existing consumers.
-            passage["score"] = entry["score"] if query_vector is not None else hit.score
+            passage["score"] = entry["score"]
+            passage["score_type"] = "rrf"
             passage["score_breakdown"] = entry["breakdown"]
             passages.append(passage)
-            record = records[hit.note_id]
+            record = records.get(hit.note_id)
+            if record is None:
+                passages.pop()
+                continue
             citation = {key: record[key] for key in ("note_id", "path", "title", "content_hash", "source_ref", "approval_status", "valid_from", "valid_to", "recorded_at", "recorded_until")}
-            citation.update(anchor=hit.anchor, section=hit.anchor, classification=hit.classification, snippet=hit.body, score=passage["score"], score_breakdown=entry["breakdown"])
+            citation.update(anchor=hit.anchor, section=hit.anchor, classification=hit.classification, snippet=hit.body, score=passage["score"], score_type="rrf", score_breakdown=entry["breakdown"])
             citations.append(citation)
         result: dict[str, Any] = {"purpose": purpose, "passages": passages, "citations": citations}
         if entity:
             record = records.get(entity)
             if record:
                 visible = {k: record[k] for k in ("note_id", "title", "ontology_class", "collection", "classification", "owner", "content_hash")}
-                neighbours = [asdict(n) for n in self.index.neighbours(entity, max_hops=1) if n.note_id in records]
+                neighbours = [asdict(n) for n in self.index.neighbours(entity, max_hops=1, filters=f) if n.note_id in records]
                 result["entity"] = {**visible, "neighbours": neighbours}
         return result
 
@@ -183,7 +191,13 @@ class FirmBrainService:
         fts = check_fts5_available()
         conn = self.index.conn
         metadata = dict(conn.execute("SELECT key,value FROM metadata"))
-        return {"status": "ok" if fts else "degraded", "fts5_available": fts, "sqlite_version": sqlite3.sqlite_version, "note_count": conn.execute("SELECT count(*) FROM notes").fetchone()[0], "section_count": conn.execute("SELECT count(*) FROM sections").fetchone()[0], "edge_count": conn.execute("SELECT count(*) FROM edges").fetchone()[0], "last_indexed_at": metadata.get("last_indexed_at"), "backend": "sqlite", "vault_root": metadata.get("vault_root"), "db_path": self.index.db_path, "vector_count": conn.execute("SELECT count(*) FROM vectors").fetchone()[0], "last_sync_summary": json.loads(metadata["last_sync_summary"]) if metadata.get("last_sync_summary") else None}
+        try:
+            self.index.validate_embedding_provider()
+            vector_ok = True
+        except ValueError:
+            vector_ok = False
+        summary = json.loads(metadata["last_sync_summary"]) if metadata.get("last_sync_summary") else None
+        return {"status": "ok" if fts and vector_ok and not (summary and summary.get("failed")) else "degraded", "fts5_available": fts, "sqlite_version": sqlite3.sqlite_version, "note_count": conn.execute("SELECT count(*) FROM notes").fetchone()[0], "section_count": conn.execute("SELECT count(*) FROM sections").fetchone()[0], "edge_count": conn.execute("SELECT count(*) FROM edges").fetchone()[0], "last_indexed_at": metadata.get("last_indexed_at"), "backend": "sqlite", "vault_root": metadata.get("vault_root"), "db_path": self.index.db_path, "vector_count": conn.execute("SELECT count(*) FROM vectors").fetchone()[0], "last_sync_summary": json.loads(metadata["last_sync_summary"]) if metadata.get("last_sync_summary") else None}
 
 
 KognosService = FirmBrainService

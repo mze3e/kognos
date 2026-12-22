@@ -9,6 +9,7 @@ from pathlib import Path
 
 from kognos import __version__, describe
 from kognos.index import SqliteIndex, check_fts5_available
+from kognos.embeddings import HashEmbeddingProvider
 from kognos.service import FirmBrainService
 
 
@@ -27,6 +28,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--incremental", action="store_true", help="sync changed notes (default)")
     mode.add_argument("--rebuild", action="store_true", help="rebuild the index")
     index.add_argument("--vectorize", action="store_true", help="use local hash embeddings")
+    index.add_argument("--drop-vectors", action="store_true", help="allow a rebuild to discard existing vectors")
     return parser
 
 
@@ -56,19 +58,31 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ok = False
         return 0 if ok else 1
     if args.command == "index":
-        index = SqliteIndex(args.db, vectorize=args.vectorize)
+        index = None
         try:
+            index = SqliteIndex(args.db, vectorize=args.vectorize)
+            if not args.vectorize and not args.drop_vectors:
+                row = index.conn.execute("SELECT value FROM metadata WHERE key='hash_dimensions'").fetchone()
+                if row:
+                    index.embedding_provider = HashEmbeddingProvider(int(row[0]))
             if args.rebuild:
-                count = index.rebuild_from_vault(args.vault)
+                count = index.rebuild_from_vault(args.vault, drop_vectors=args.drop_vectors)
+                failed = False
             else:
+                if args.drop_vectors:
+                    raise ValueError("--drop-vectors requires --rebuild")
                 summary = index.sync_vault(args.vault)
                 count = summary["added"] + summary["updated"] + summary["unchanged"]
+                failed = bool(summary["failed"])
                 print("Sync: " + ", ".join(f"{key}={value}" for key, value in summary.items()))
             health = FirmBrainService(index).health()
             print(f"Indexed notes: {count}\nEdges: {health['edge_count']}\nDatabase: {args.db}")
+            return 1 if failed else 0
+        except (ValueError, OSError, sqlite3.Error, ImportError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
         finally:
-            index.close()
-        return 0
+            if index: index.close()
     parser.print_help()
     return 0
 
