@@ -182,7 +182,23 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
         p = self._params(filters)
         if p['collections'] == [] or p['zones'] == [] or limit <= 0: return []
         p['limit'] = limit
-        rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note ORDER BY n.note_id LIMIT $limit', p)
+        try:
+            rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note ORDER BY n.note_id LIMIT $limit', p)
+        except Exception:
+            safe = _SCOPE.replace("datetime(replace(n.expires_at, ' ', 'T')) > datetime()", "false")
+            rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + safe + ' RETURN properties(n) AS note ORDER BY n.note_id LIMIT $limit', p)
+            kept = []
+            for row in rows:
+                expiry = row['note'].get('expires_at')
+                try:
+                    if expiry and _instant(str(expiry).replace(' ', 'T')) <= datetime.now(timezone.utc):
+                        continue
+                    if expiry:
+                        _instant(str(expiry).replace(' ', 'T'))
+                except (ValueError, TypeError):
+                    continue
+                kept.append(row)
+            rows = kept
         defaults = dict.fromkeys(('valid_from', 'valid_to', 'recorded_at', 'recorded_until',
                                   'retention_date', 'source_ref', 'supersedes', 'content_hash',
                                   'playbook_key', 'version', 'published_at', 'owner',
@@ -299,6 +315,22 @@ RETURN note_count, section_count, edge_count, vector_count''')
         rows = self._run('MATCH (s:KognosSection {index_id: $index_id, note_id: $note_id}) WHERE $anchor IS NULL OR s.anchor = $anchor RETURN properties(s) AS item ORDER BY s.position', {'note_id': note_id, 'anchor': anchor})
         return [dict(r['item']) for r in rows]
 
+    def sync_note_events(self):
+        from kognos.vault import current_note_events
+        rows = self._run('MATCH (m:KognosMeta {index_id: $index_id, key: $key}) RETURN m.value AS value', {'key': 'note_event_seq'})
+        seq = int(rows[0]['value']) if rows else 0
+        for event in current_note_events(self.list_signal_notes()):
+            existing = self._run('MATCH (e:KognosNoteEvent {index_id: $index_id, note_id: $note_id, field: $field, timestamp: $timestamp}) RETURN e.seq AS seq', event)
+            if existing:
+                continue
+            seq += 1
+            self._run('CREATE (e:KognosNoteEvent {index_id: $index_id, seq: $seq, note_id: $note_id, field: $field, timestamp: $timestamp})', {**event, 'seq': seq})
+        self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'note_event_seq', 'value': str(seq)})
+
+    def list_note_events(self, after=0):
+        rows = self._run('MATCH (e:KognosNoteEvent {index_id: $index_id}) WHERE e.seq > $after RETURN e.seq AS seq, e.note_id AS note_id, e.field AS field, e.timestamp AS timestamp ORDER BY e.seq', {'after': after})
+        return rows
+
     def list_signal_notes(self):
         rows = self._run("MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND n.ontology_class = 'Signal' RETURN properties(n) AS item ORDER BY n.note_id")
         return [self._note_defaults(r['item']) for r in rows]
@@ -333,7 +365,9 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
                 for event in records:
                     existing = self.get_end_record(event['note_id'])
                     if existing and existing != event:
-                        raise ValueError('Conflicting end records')
+                        from kognos.vault import read_end_record_history
+                        if existing not in read_end_record_history(root).get(event['note_id'], []):
+                            raise ValueError('Conflicting end records')
         except Exception as exc:
             self._ledger_error = str(exc)
             self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
@@ -456,6 +490,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         summary = self._transaction(sync)
         if ledger_conflict:
             raise ValueError('Invalid closure ledger')
+        self.sync_note_events()
         return summary
 
     def _emit_closure_signal(self, event):

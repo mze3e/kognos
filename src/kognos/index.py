@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
-from .vault import _instant, load_note, vault_paths, extract_links, read_end_records
+from .vault import _instant, load_note, vault_paths, extract_links, read_end_records, current_note_events
 
 PARSER_VERSION = "6"
 
@@ -85,6 +85,7 @@ class SqliteIndex:
         CREATE INDEX IF NOT EXISTS fts_rows_note ON fts_rows(note_id);
         CREATE TABLE IF NOT EXISTS end_records (note_id TEXT PRIMARY KEY, valid_to TEXT NOT NULL, recorded_until TEXT NOT NULL, event_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload TEXT NOT NULL);
+        CREATE TABLE IF NOT EXISTS note_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL, field TEXT NOT NULL, timestamp TEXT NOT NULL, UNIQUE(note_id, field, timestamp));
         CREATE TABLE IF NOT EXISTS proposals (proposal_id TEXT PRIMARY KEY, caller_id TEXT, kind TEXT, payload TEXT, created_at TEXT);
         """)
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(edges)")}
@@ -114,6 +115,15 @@ class SqliteIndex:
 
     def list_signal_notes(self) -> list[dict[str, Any]]:
         return [self.get_note(row[0]) for row in self.conn.execute("SELECT note_id FROM notes")]
+
+    def sync_note_events(self):
+        events = current_note_events(self.list_signal_notes())
+        with self.conn:
+            for event in events:
+                self.conn.execute("INSERT OR IGNORE INTO note_events (note_id, field, timestamp) VALUES (?,?,?)", (event["note_id"], event["field"], event["timestamp"]))
+
+    def list_note_events(self, after=0):
+        return [dict(row) for row in self.conn.execute("SELECT seq, note_id, field, timestamp FROM note_events WHERE seq>? ORDER BY seq", (after,))]
 
     def list_signals(self, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM signals WHERE id>? ORDER BY id LIMIT ?", (after_id, limit))
@@ -184,7 +194,7 @@ class SqliteIndex:
         for row in self.conn.execute("SELECT id, payload FROM signals"):
             stored = json.loads(row[1])
             data = stored.get("data") if isinstance(stored, dict) else {}
-            if isinstance(data, dict) and data.get("note_id") == event["note_id"]:
+            if isinstance(data, dict) and data.get("note_id") == event["note_id"] and stored.get("_kognos_signal"):
                 current = stored.get("_kognos_signal") or {}
                 if not current.get("collection") and envelope.get("collection"):
                     self.conn.execute("UPDATE signals SET payload=? WHERE id=?", (payload, row[0]))
@@ -302,7 +312,9 @@ class SqliteIndex:
                 for event in records:
                     existing = self.get_end_record(event["note_id"])
                     if existing and existing != event:
-                        raise ValueError("Conflicting end records")
+                        from .vault import read_end_record_history
+                        if existing not in read_end_record_history(root).get(event["note_id"], []):
+                            raise ValueError("Conflicting end records")
         except Exception as exc:
             with self.conn:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('ledger_error',?)", (str(exc),))
@@ -371,8 +383,12 @@ class SqliteIndex:
                 for event in end_records:
                     existing_end = self.get_end_record(event["note_id"])
                     if existing_end and existing_end != event:
-                        raise ValueError("Conflicting end records")
-                    if not existing_end:
+                        from .vault import read_end_record_history
+                        history = read_end_record_history(root).get(event["note_id"], [])
+                        if existing_end not in history:
+                            raise ValueError("Conflicting end records")
+                        self.conn.execute("UPDATE end_records SET valid_to=?, recorded_until=?, event_json=? WHERE note_id=?", (event["valid_to"], event["recorded_until"], json.dumps(event), event["note_id"]))
+                    elif not existing_end:
                         self.conn.execute("INSERT INTO end_records VALUES (?,?,?,?)", (event["note_id"], event["valid_to"], event["recorded_until"], json.dumps(event)))
 
             for note_id in sorted(existing.keys() - paths.keys()):
@@ -434,7 +450,7 @@ class SqliteIndex:
                 for event in end_records:
                     self._emit_closure_signal(event)
             summary["duration_ms"] = round((time.perf_counter() - start) * 1000, 3)
-            if self.embedding_provider:
+            if self.embedding_provider and not ledger_conflict:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))
                 if isinstance(self.embedding_provider, HashEmbeddingProvider):
                     self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('hash_dimensions',?)", (str(self.embedding_provider.dimensions),))
@@ -447,6 +463,7 @@ class SqliteIndex:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))
         if ledger_conflict:
             raise ValueError("Invalid closure ledger")
+        self.sync_note_events()
         return summary
 
     incremental_index = sync_vault

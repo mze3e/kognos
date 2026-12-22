@@ -256,6 +256,23 @@ def is_active_at(note_or_fm: VaultNote | NoteFrontMatter, as_of_valid: str | Non
     return True
 
 
+def current_note_events(notes):
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    events = []
+    for note in notes:
+        if not note:
+            continue
+        if note.get("recorded_at") and _instant(note["recorded_at"]) > now:
+            continue
+        for field in ("recorded_at", "valid_to", "recorded_until"):
+            if note.get(field) and _instant(note[field]) <= now:
+                events.append({"note_id": note["note_id"], "field": field, "timestamp": note[field]})
+        if note.get("supersedes") and note.get("recorded_at"):
+            events.append({"note_id": note["note_id"], "field": "supersedes", "timestamp": note["recorded_at"]})
+    return events
+
+
 def write_end_record(root, event):
     """Create an exclusively created closure ledger entry."""
     import json
@@ -267,21 +284,47 @@ def write_end_record(root, event):
     return path
 
 
-def read_end_records(root):
+def read_end_record_history(root):
     import json
     ledger = Path(root).resolve() / ".kognos" / "end-records"
-    result = []
-    seen = set()
+    history = {}
     for path in sorted(ledger.glob("*.md")):
         event = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(event, dict) or not isinstance(event.get("note_id"), str) or not event["note_id"].strip():
             raise ValueError(f"Invalid closure ledger entry: {path}")
-        if event["note_id"] in seen:
-            raise ValueError(f"Duplicate closure ledger entry: {path}")
-        seen.add(event["note_id"])
         for field in ("valid_to", "recorded_until"):
             if not isinstance(event.get(field), str) or not event[field].strip():
                 raise ValueError(f"Invalid {field} in closure ledger: {path}")
             _instant(event[field])
-        result.append(event)
+        history.setdefault(event["note_id"], []).append(event)
+    for note_id, events in history.items():
+        if len(events) == 1:
+            continue
+        stamps = {event["recorded_until"] for event in events}
+        linked = [event for event in events if event.get("prior_recorded_until")]
+        if len(stamps) != len(events) or len(linked) != len(events) - 1 or any(event["prior_recorded_until"] not in stamps for event in linked):
+            raise ValueError(f"Duplicate closure ledger entry: {note_id}")
+    return history
+
+
+def read_end_records(root):
+    history = read_end_record_history(root)
+    result = []
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    for events in history.values():
+        active = [event for event in events if _instant(event["recorded_until"]) <= now and _instant(event["valid_to"]) <= now]
+        chosen = min(active or events, key=lambda event: (_instant(event["valid_to"]), _instant(event["recorded_until"])))
+        result.append(chosen)
     return result
+
+
+def write_linked_end_record(root, event):
+    """Append a second closure that links to an existing record for the same note."""
+    import json
+    ledger = Path(root).resolve() / ".kognos" / "end-records"
+    ledger.mkdir(parents=True, exist_ok=True)
+    path = ledger / (hashlib.sha256((event["note_id"] + "\n" + event["recorded_until"]).encode()).hexdigest() + ".md")
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(event, sort_keys=True) + "\n")
+    return path

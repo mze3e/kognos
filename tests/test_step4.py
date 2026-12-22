@@ -126,6 +126,7 @@ class FakePostgresConnection:
         CREATE TABLE kognos_meta (graph_name text not null, key text, value text, primary key(graph_name,key));
         CREATE TABLE kognos_signals (id integer primary key autoincrement, graph_name text not null, event_type text, payload text, created_at text);
         CREATE TABLE kognos_proposals (proposal_id text, graph_name text not null, kind text, payload text, submitted_by text, status text, created_at text, primary key(graph_name,proposal_id));
+        CREATE TABLE kognos_note_events (graph_name text not null, seq integer, note_id text, field text, timestamp text, primary key(graph_name, note_id, field, timestamp));
         ''')
 
     def execute(self, sql, params=()):
