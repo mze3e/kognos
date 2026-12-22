@@ -41,8 +41,8 @@ def test_live_service_and_storage(live_backend, setup):
     assert live_backend.get_note('play')['valid_to'] is None
     from kognos.vault import _instant
     assert _instant(live_backend.get_note('signal')['recorded_at']).isoformat().startswith('2020-01-01T00:00:00')
-    service = FirmBrainService(live_backend)
-    responses = [service.whoami(caller), service.get_truth_map(caller), service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'), service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'), service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello'}), service.health(caller)]
+    service = FirmBrainService(live_backend, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
+    responses = [service.whoami(caller), service.get_truth_map(caller), service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'), service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'), service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello', 'run_id': 'live-run'}), service.health(caller)]
     assert responses[2]['passages'] and responses[6]['signals']
     for response in responses: json.dumps(response)
 

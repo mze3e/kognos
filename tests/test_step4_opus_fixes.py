@@ -130,7 +130,7 @@ def test_postgres_service_all_tools_and_storage(setup):
     index = PostgresAgeIndexBackend(connection=FakePostgresConnection())
     index.ensure_schema()
     for path in vault_paths(vault): index.index_note(load_note(path, vault))
-    service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'ALLOW'})
+    service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
     responses = [service.whoami(caller), service.get_truth_map(caller),
                  service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'),
                  service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'),
@@ -144,6 +144,7 @@ def test_postgres_service_all_tools_and_storage(setup):
 
 
 def test_postgres_graph_isolation_and_preserved_links(tmp_path):
+    from kognos.models import CatalogFilter
     from kognos.adapters.postgres import PostgresAgeIndexBackend
     from test_step4 import FakePostgresConnection, _graph_note
 
@@ -158,10 +159,10 @@ def test_postgres_graph_isolation_and_preserved_links(tmp_path):
     second.index_note(_graph_note(tmp_path, 'a', 'other'))
     assert 'hello' in first.get_note('a')['body'] and 'other' in second.get_note('a')['body']
     assert first.search_text('what about hello')
-    assert [h.note_id for h in first.neighbours('a', link_types='related')] == ['b']
+    assert [h.note_id for h in first.neighbours('a', link_types='related', filters=CatalogFilter(max_classification='internal'))] == ['b']
     assert first.remove_note('b')
     first.index_note(_graph_note(tmp_path, 'b'))
-    assert [h.note_id for h in first.neighbours('a', link_types='related')] == ['b']
+    assert [h.note_id for h in first.neighbours('a', link_types='related', filters=CatalogFilter(max_classification='internal'))] == ['b']
     assert any('n.title = null' in sql and 'DETACH DELETE' not in sql for sql, _ in conn.calls)
 
 
@@ -199,7 +200,7 @@ def test_neo4j_service_all_tools_and_nulls(setup):
     index.ensure_schema()
     for path in vault_paths(vault): index.index_note(load_note(path, vault))
     assert index.get_note('play')['valid_to'] is None
-    service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'ALLOW'})
+    service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
     responses = [service.whoami(caller), service.get_truth_map(caller), service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'), service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'), service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello', 'run_id': 'run-1'}), service.health(caller)]
     assert responses[2]['passages'] and responses[6]['signals']
     for response in responses: json.dumps(response)

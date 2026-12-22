@@ -36,6 +36,10 @@ class IndexBackend(Protocol):
     def list_signal_notes(self) -> list[dict[str, Any]]: ...
     def list_signals(self, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]: ...
     def record_end_record(self, event: dict, replacement: VaultNote | None = None) -> None: ...
+    def get_end_record(self, note_id: str) -> dict | None: ...
+    def sync_end_records(self, records: list[dict]) -> None: ...
+    def get_vault_root(self) -> str | None: ...
+    def get_proposal(self, proposal_id: str) -> dict | None: ...
     def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
         from kognos.signals import emit_signal
         return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
@@ -130,12 +134,29 @@ class SqliteIndex:
             if replacement is not None:
                 if self.get_note(replacement.note_id) is not None:
                     raise ValueError("Replacement already exists")
+                self.validate_embedding_provider()
                 self._index(replacement)
-            self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if replacement else "ended", json.dumps(event)))
+                if self.embedding_provider and self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
+                    self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))
+            self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if replacement else "ended", json.dumps({"_kognos_signal": {k: event[k] for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}, "data": event})))
 
     def get_end_record(self, note_id):
         row = self.conn.execute("SELECT event_json FROM end_records WHERE note_id=?", (note_id,)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def get_vault_root(self):
+        row = self.conn.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
+        return row[0] if row else None
+
+    def get_proposal(self, proposal_id):
+        row = self.conn.execute("SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
+        if not row: return None
+        return {**dict(row), "submitted_by": row["caller_id"], "payload": json.loads(row["payload"])}
+
+    def sync_end_records(self, records):
+        with self.conn:
+            self.conn.execute("DELETE FROM end_records")
+            self.conn.executemany("INSERT INTO end_records VALUES (?,?,?,?)", [(e["note_id"], e["valid_to"], e["recorded_until"], json.dumps(e)) for e in records])
 
     def record_proposal(self, proposal_id: str, kind: str, payload: dict[str, Any], submitted_by: str, status: str = "pending") -> dict[str, Any]:
         if status != "pending":
@@ -155,7 +176,7 @@ class SqliteIndex:
             vector_ok = False
         fts = check_fts5_available()
         counts = {f"{name[:-1]}_count": self.conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in ("notes", "sections", "edges", "vectors")}
-        return {"status": "ok" if fts and vector_ok and not (summary and summary.get("failed")) else "degraded", "fts5_available": fts, "sqlite_version": sqlite3.sqlite_version, **counts, "last_indexed_at": metadata.get("last_indexed_at"), "backend": "sqlite", "backend_name": "sqlite", "last_sync_summary": {k: (len(v) if isinstance(v, list) else v) for k, v in summary.items()} if summary else None}
+        return {"status": "ok" if fts and vector_ok and not metadata.get("ledger_error") and not (summary and summary.get("failed")) else "degraded", "fts5_available": fts, "sqlite_version": sqlite3.sqlite_version, **counts, "last_indexed_at": metadata.get("last_indexed_at"), "backend": "sqlite", "backend_name": "sqlite", "last_sync_summary": {k: (len(v) if isinstance(v, list) else v) for k, v in summary.items()} if summary else None}
 
     def close(self) -> None:
         self.conn.close()
@@ -236,12 +257,24 @@ class SqliteIndex:
         if not row or not self.embedding_provider or row[0] != self._embedding_signature():
             raise ValueError("Stored vectors require the matching embedding provider and dimensions")
 
+    def _validated_ledger(self, root):
+        try:
+            records = read_end_records(root)
+        except Exception as exc:
+            with self.conn:
+                self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('ledger_error',?)", (str(exc),))
+            raise ValueError("Invalid closure ledger") from exc
+        with self.conn:
+            self.conn.execute("DELETE FROM metadata WHERE key='ledger_error'")
+        return records
+
     def rebuild_from_vault(self, vault_root: Path | str, *, drop_vectors: bool = False) -> int:
         if self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone() and not drop_vectors:
             self.validate_embedding_provider()
         root = Path(vault_root).resolve()
         if not root.is_dir():
             raise ValueError("Vault root must be an existing directory")
+        self._validated_ledger(root)
         with self.conn:
             for table in ("notes", "note_zones", "sections", "notes_fts", "fts_rows", "edges", "vectors", "file_metadata", "end_records"):
                 self.conn.execute(f"DELETE FROM {table}")
@@ -261,7 +294,7 @@ class SqliteIndex:
         previous_root = self.conn.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
         if previous_root and previous_root[0] != str(root):
             raise ValueError("Index belongs to a different vault; rebuild it first")
-        end_records = read_end_records(root)
+        end_records = self._validated_ledger(root)
         start = time.perf_counter()
         model_row = self.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
         if model_row and not self.embedding_provider and self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
@@ -276,13 +309,17 @@ class SqliteIndex:
         existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
         summary = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0, "failed": []}
         with self.conn:
+            ledger_ids = {event["note_id"] for event in end_records}
+            for row in self.conn.execute("SELECT note_id FROM end_records").fetchall():
+                if row[0] not in ledger_ids:
+                    self.conn.execute("DELETE FROM end_records WHERE note_id=?", (row[0],))
             for event in end_records:
                 existing_end = self.get_end_record(event["note_id"])
                 if existing_end and existing_end != event:
                     raise ValueError("Conflicting end records")
                 if not existing_end:
                     self.conn.execute("INSERT INTO end_records VALUES (?,?,?,?)", (event["note_id"], event["valid_to"], event["recorded_until"], json.dumps(event)))
-                    self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if event.get("superseding_note_id") else "ended", json.dumps(event)))
+
             for note_id in sorted(existing.keys() - paths.keys()):
                 self._remove(note_id)
                 summary["removed"] += 1
@@ -346,12 +383,16 @@ class SqliteIndex:
             if d["approval_status"] not in statuses: continue
             if f.ontology_class and d["ontology_class"] != f.ontology_class: continue
             if f.owner and d["owner"] != f.owner: continue
+            from .vault import parse_front_matter
+            expiry = parse_front_matter(d["raw_text"])[0].get("expires_at")
+            if expiry and _instant(expiry) <= now: continue
             active = True
             closure = self.get_end_record(d["note_id"])
             recorded_point = _instant(f.as_of_recorded) if f.as_of_recorded else now
             if closure and recorded_point >= _instant(closure["recorded_until"]):
-                d["valid_to"] = closure["valid_to"]
-                d["recorded_until"] = closure["recorded_until"]
+                if not d["valid_to"] or _instant(closure["valid_to"]) < _instant(d["valid_to"]):
+                    d["valid_to"] = closure["valid_to"]
+                # Preserve earlier valid-time history after the closure is recorded.
             for start, end, point in (("valid_from", "valid_to", f.as_of_valid), ("recorded_at", "recorded_until", f.as_of_recorded)):
                 t = _instant(point) if point else now
                 if (d[start] and _instant(d[start]) > t) or (d[end] and t >= _instant(d[end])):

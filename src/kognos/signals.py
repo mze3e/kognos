@@ -3,6 +3,8 @@ from datetime import datetime, timezone
 
 
 def emit_signal(index, caller, event_type, payload, collection, zones, classification='internal', approval_status='approved', occurred_at=None):
+    if not isinstance(event_type, str) or event_type in {"playbook_workflow", "ended", "superseded"} or event_type.startswith(("_", "kognos.")):
+        raise ValueError("Reserved internal signal type")
     from .models import classification_at_most
     from .vault import _instant
     if collection not in caller.collections or not zones or not set(zones).intersection(caller.zones):

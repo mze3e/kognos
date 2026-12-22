@@ -35,7 +35,8 @@ def test_denied_proposal_does_not_write(tmp_path, caller, decision):
 def test_human_approval_and_tier_validation(tmp_path, caller):
     index = SqliteIndex(tmp_path / 'index.db')
     service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'HUMAN_APPROVAL', 'approval_id': 'approval-1'})
-    assert service.propose(caller, 'working', {'run_id': 'run-1'})['approval_id'] == 'approval-1'
+    with pytest.raises(PermissionError):
+        service.propose(caller, 'working', {'run_id': 'run-1'})
     for tier, payload in [('working', {'text': 'x'}), ('relationship', {'verifier': 'author'}), ('institutional', {'text': 'x'}), ('verified_fact', {'source_ref': ' '})]:
         with pytest.raises(ValueError):
             service.propose(caller, tier, payload)
@@ -73,27 +74,27 @@ def test_append_end_record_supersedes_and_rebuilds(indexed_vault, caller, tmp_pa
     vault, path, index, _ = indexed_vault
     original = path.read_bytes()
     service = FirmBrainService(index, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd1', 'evidence_id': 'e1'})
-    event = service.append_end_record(caller, vault, 'old', '2021-01-01', '2022-01-01', 'replaced', {'note_id': 'new', 'body': 'new content'})
+    event = service.append_end_record(caller, vault, 'old', '2021-01-01', None, 'replaced', {'note_id': 'new', 'body': 'new content'})
     assert path.read_bytes() == original
     assert event['decision_id'] == 'd1' and event['evidence_id'] == 'e1'
     assert index.list_signals()[-1]['payload'] == event
     def ids(db, valid, recorded):
         return {n['note_id'] for n in db.filter_catalog(CatalogFilter(as_of_valid=valid, as_of_recorded=recorded))}
     assert ids(index, '2020-06-01', '2021-06-01') == {'old'}
-    assert ids(index, '2023-01-01', '2023-01-01') == {'new'}
+    assert ids(index, '2023-01-01', event['recorded_until']) == {'new'}
     with pytest.raises(ValueError):
         service.append_end_record(caller, vault, 'old')
     rebuilt = SqliteIndex(tmp_path / 'rebuilt.db')
     rebuilt.rebuild_from_vault(vault)
     assert ids(rebuilt, '2020-06-01', '2021-06-01') == {'old'}
-    assert ids(rebuilt, '2023-01-01', '2023-01-01') == {'new'}
-    assert rebuilt.list_signals()[-1]['payload'] == event
+    assert ids(rebuilt, '2023-01-01', event['recorded_until']) == {'new'}
+    assert rebuilt.get_end_record('old') == event
 
 
 @pytest.mark.parametrize(('valid_to', 'recorded_until'), [('2019-01-01', '2022-01-01'), ('2021-01-01', '2019-01-01')])
 def test_reject_backdated_closure(indexed_vault, caller, valid_to, recorded_until):
     vault, _, index, _ = indexed_vault
-    service = FirmBrainService(index, gate=lambda **kw: {'outcome': 'ALLOW'})
+    service = FirmBrainService(index, gate=lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
     before = list(index.conn.iterdump())
     with pytest.raises(ValueError):
         service.append_end_record(caller, vault, 'old', valid_to, recorded_until)
@@ -120,7 +121,7 @@ def test_durable_signal_scope_and_pagination(tmp_path, caller):
     assert [first['signals'][0]['event_type'], second['signals'][0]['event_type']] == ['one', 'two']
     assert first['has_more'] and not second['has_more']
     all_later = service.list_signals_since(replace(caller, allow_drafts=True), 0, as_of='2031-01-01')
-    assert [s['event_type'] for s in all_later['signals']] == ['one', 'draft', 'future', 'two']
+    assert [s['event_type'] for s in all_later['signals']] == ['one', 'draft', 'two']
     for invalid in [-1, True, 'signal:-1', 'signal:', 'nonsense']:
         with pytest.raises(ValueError):
             service.list_signals_since(caller, invalid)
@@ -129,6 +130,9 @@ def test_durable_signal_scope_and_pagination(tmp_path, caller):
 def test_playbook_workflow_and_gate(tmp_path, caller):
     from dataclasses import replace
     index = SqliteIndex(tmp_path / 'playbooks.db')
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    index.sync_vault(vault)
     allow = lambda **kw: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'}
     service = FirmBrainService(index, gate=allow)
     reviewer = replace(caller, caller_id='reviewer')

@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import CLASSIFICATIONS, CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, vault_paths
+from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records
 
 
 # All values, including authorization parameters, are supplied separately to Cypher.
@@ -23,7 +23,9 @@ AND ($ontology_class IS NULL OR n.ontology_class = $ontology_class)
 AND (n.valid_from IS NULL OR datetime(n.valid_from) <= datetime($valid))
 AND (n.valid_to IS NULL OR datetime($valid) < datetime(n.valid_to))
 AND (n.recorded_at IS NULL OR datetime(n.recorded_at) <= datetime($recorded))
-AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(n.recorded_until))"""
+AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(n.recorded_until))
+AND (n.expires_at IS NULL OR datetime(n.expires_at) > datetime())
+AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_id}) WHERE datetime($recorded) >= datetime(c.recorded_until) AND datetime($valid) >= datetime(c.valid_to) }"""
 
 
 class Neo4jIndexBackend:
@@ -44,6 +46,7 @@ class Neo4jIndexBackend:
         self.database = database
         self.embedding_provider = embedder
         self.remote_max_classification = None
+        self._ledger_error = None
 
     def _run(self, query, params=None):
         params = {**(params or {}), 'index_id': self.index_id}
@@ -122,6 +125,7 @@ class Neo4jIndexBackend:
         props = {k: getattr(f, k) for k in fields}
         for key in ('valid_from', 'valid_to', 'recorded_at', 'recorded_until', 'retention_date', 'published_at'):
             if props[key]: props[key] = _instant(props[key]).isoformat()
+        props['expires_at'] = f.extra.get('expires_at')
         props.update(index_id=self.index_id, note_id=note.note_id, path=str(note.path), title=f.title or note.note_id,
                      content_hash=note.content_hash, body=note.body, raw_text=note.raw_text, indexed=True)
         sections = [dict(index_id=self.index_id, position=i, note_id=note.note_id, anchor=s.anchor, heading=s.heading, level=s.level,
@@ -246,11 +250,14 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge 
     def rebuild_from_vault(self, vault_path):
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
+        records = self._validated_ledger(root)
         notes = [load_note(path, root) for path in vault_paths(root)]
         def rebuild():
             self._run('MATCH (s:KognosSection {index_id: $index_id}) DETACH DELETE s')
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
             for note in notes: self.index_note(note)
+            self.sync_end_records(records)
+            self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'vault_root', 'value': str(root)})
             return len(notes)
         return self._transaction(rebuild)
 
@@ -299,6 +306,46 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         self._run('CREATE (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id, kind: $kind, payload: $payload, submitted_by: $submitted_by, status: $status, created_at: $created_at}) RETURN p.proposal_id AS id', {**item, 'payload': json.dumps(payload)})
         return item
 
+    def _validated_ledger(self, root):
+        try:
+            records = read_end_records(root)
+        except Exception as exc:
+            self._ledger_error = str(exc)
+            raise ValueError('Invalid closure ledger') from exc
+        self._ledger_error = None
+        return records
+
+    def get_vault_root(self):
+        rows = self._run('MATCH (m:KognosMeta {index_id: $index_id, key: $key}) RETURN m.value AS value', {'key': 'vault_root'})
+        return rows[0]['value'] if rows else None
+
+    def get_proposal(self, proposal_id):
+        rows = self._run('MATCH (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id}) RETURN properties(p) AS item', {'proposal_id': proposal_id})
+        if not rows: return None
+        item = dict(rows[0]['item'])
+        item['payload'] = json.loads(item['payload'])
+        return item
+
+    def get_end_record(self, note_id):
+        rows = self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) RETURN e.event_json AS event_json', {'note_id': note_id})
+        return json.loads(rows[0]['event_json']) if rows else None
+
+    def sync_end_records(self, records):
+        self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) DELETE e')
+        for event in records:
+            self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**event, 'event_json': json.dumps(event)})
+
+    def record_end_record(self, event, replacement=None):
+        def write():
+            if self.get_end_record(event['note_id']): raise ValueError('Note is already closed')
+            self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**event, 'event_json': json.dumps(event)})
+            if replacement is not None:
+                self.validate_embedding_provider()
+                self.index_note(replacement)
+            payload = {'_kognos_signal': {k:event[k] for k in ('collection','zones','classification','approval_status','occurred_at')}, 'data':event}
+            self.record_signal('superseded' if replacement else 'ended', payload)
+        return self._transaction(write)
+
     def stats(self):
         result = self.health()
         rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
@@ -306,19 +353,21 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         summary = json.loads(meta['last_sync_summary']) if meta.get('last_sync_summary') else None
         try: self.validate_embedding_provider()
         except ValueError: result['status'] = 'degraded'
-        if summary and summary.get('failed'): result['status'] = 'degraded'
+        if self._ledger_error or (summary and summary.get('failed')): result['status'] = 'degraded'
         result.update(fts5_available=False, backend_name='neo4j', last_indexed_at=meta.get('last_indexed_at'), last_sync_summary={k: len(v) if isinstance(v, list) else v for k, v in summary.items()} if summary else None)
         return result
 
     def sync_vault(self, vault_root):
         root = Path(vault_root).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
+        records = self._validated_ledger(root)
         start = time.perf_counter()
         def sync():
             rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
             meta = {r['key']: r['value'] for r in rows}
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
+            self.sync_end_records(records)
             rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true RETURN n.note_id AS note_id, n.content_hash AS content_hash')
             existing = {r['note_id']: r['content_hash'] for r in rows}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}

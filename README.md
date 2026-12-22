@@ -82,3 +82,6 @@ kognos review --db ./kognos.sqlite3 --caller reviewer --collection policies --zo
 Install `kognos[postgres]` for the PostgreSQL adapter, which requires PostgreSQL with the pgvector and Apache AGE extensions. Construct `PostgresAgeIndexBackend` with a DSN or connection and call `ensure_schema()` before indexing.
 
 Install `kognos[neo4j]` for the Neo4j adapter and construct `Neo4jIndexBackend` with a URI and authentication or an existing driver. Both adapters support indexing, scoped retrieval, vector search, and graph traversal. The `create_index_backend` factory can construct either adapter.
+
+
+Kognita HUMAN_APPROVAL is a hold, not permission to execute. A trusted gate must verify a non-empty approval ID, approved status, any supplied expiry, and the exact canonical payload hash before Kognos accepts it. Pending, marked, rejected, expired, missing, and mismatched approvals are denied. ALLOW decisions require decision and evidence IDs.

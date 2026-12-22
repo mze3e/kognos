@@ -97,7 +97,7 @@ def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
         raise ValueError("Duplicate section override")
     result, used, stack = [], {"__preamble__"}, []
     heading, level, anchor, content = "", 0, "__preamble__", []
-    effective = fm.classification
+    effective = max((fm.classification, overrides.get("__preamble__", fm.classification)), key=classification_rank)
     fence = None
     def flush():
         if content or level:
@@ -210,6 +210,19 @@ def is_active_at(note_or_fm: VaultNote | NoteFrontMatter, as_of_valid: str | Non
         t = _instant(when) if when else now
         if (start and _instant(start) > t) or (end and t >= _instant(end)):
             return False
+    if isinstance(note_or_fm, VaultNote) and getattr(note_or_fm, "source_path", None):
+        root = note_or_fm.source_path
+        for _ in note_or_fm.path.parts:
+            root = root.parent
+        for event in read_end_records(root):
+            if event["note_id"] == note_or_fm.note_id:
+                valid = _instant(as_of_valid) if as_of_valid else now
+                recorded = _instant(as_of_recorded) if as_of_recorded else now
+                if recorded >= _instant(event["recorded_until"]) and valid >= _instant(event["valid_to"]):
+                    return False
+    expiry = fm.extra.get("expires_at")
+    if expiry and _instant(expiry) <= now:
+        return False
     return True
 
 
@@ -227,4 +240,18 @@ def write_end_record(root, event):
 def read_end_records(root):
     import json
     ledger = Path(root).resolve() / ".kognos" / "end-records"
-    return [json.loads(path.read_text(encoding="utf-8")) for path in sorted(ledger.glob("*.md"))]
+    result = []
+    seen = set()
+    for path in sorted(ledger.glob("*.md")):
+        event = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(event, dict) or not isinstance(event.get("note_id"), str) or not event["note_id"].strip():
+            raise ValueError(f"Invalid closure ledger entry: {path}")
+        if event["note_id"] in seen:
+            raise ValueError(f"Duplicate closure ledger entry: {path}")
+        seen.add(event["note_id"])
+        for field in ("valid_to", "recorded_until"):
+            if not isinstance(event.get(field), str) or not event[field].strip():
+                raise ValueError(f"Invalid {field} in closure ledger: {path}")
+            _instant(event[field])
+        result.append(event)
+    return result

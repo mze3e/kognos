@@ -122,6 +122,7 @@ class FakePostgresConnection:
         CREATE TABLE kognos_sections (graph_name text not null, note_id text, anchor text, heading text, level integer, classification text, body text, position integer, primary key(graph_name,note_id,anchor));
         CREATE TABLE kognos_edges (graph_name text not null, source_id text, target_id text, relation text, classification text, anchor text, primary key(graph_name,source_id,target_id,relation,anchor));
         CREATE TABLE kognos_vectors (graph_name text not null, note_id text, anchor text, embedding text, dimensions integer, model_signature text, primary key(graph_name,note_id,anchor));
+        CREATE TABLE kognos_end_records (graph_name text not null, note_id text not null, event_json text not null, primary key(graph_name,note_id));
         CREATE TABLE kognos_meta (graph_name text not null, key text, value text, primary key(graph_name,key));
         CREATE TABLE kognos_signals (id integer primary key autoincrement, graph_name text not null, event_type text, payload text, created_at text);
         CREATE TABLE kognos_proposals (proposal_id text, graph_name text not null, kind text, payload text, submitted_by text, status text, created_at text, primary key(graph_name,proposal_id));
@@ -156,7 +157,7 @@ class FakePostgresConnection:
                 def fetchall(self): return hits
             return Results()
         params = tuple(json.dumps(v) if isinstance(v, list) else v for v in params)
-        sql = sql.replace('%s', '?').replace('::vector', '')
+        sql = sql.replace('%s', '?').replace('::vector', '').replace('::text', '')
         cur = self.db.execute(sql, params)
         if sql.startswith('SELECT note_id,path,title,ontology_class,collection,classification,zones'):
             rows = cur.fetchall()
@@ -256,6 +257,7 @@ class FakeNeo4jDriver:
         self.signals = []
         self.meta = {}
         self.proposals = []
+        self.end_records = {}
 
     def session(self, database=None):
         return self
@@ -265,11 +267,11 @@ class FakeNeo4jDriver:
     def close(self): self.closed = True
     def begin_transaction(self):
         import copy
-        self._snapshot = copy.deepcopy((self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals))
+        self._snapshot = copy.deepcopy((self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals, self.end_records))
         return self
     def commit(self): self._snapshot = None
     def rollback(self):
-        self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals = self._snapshot
+        self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals, self.end_records = self._snapshot
         self._snapshot = None
 
     def run(self, cypher, params):
@@ -282,6 +284,15 @@ class FakeNeo4jDriver:
         def owns(n): return n.get('index_id', 'kognos_default') == namespace
         def clean(props): return {k: v for k, v in props.items() if v is not None}
         if cypher.startswith('CREATE CONSTRAINT'): return []
+        if cypher.startswith('MATCH (e:KognosEndRecord'):
+            if 'DELETE e' in cypher:
+                self.end_records = {k:v for k,v in self.end_records.items() if k[0] != namespace}
+                return []
+            event = self.end_records.get((namespace, params['note_id']))
+            return [{'event_json': event['event_json']}] if event else []
+        if cypher.startswith('CREATE (e:KognosEndRecord'):
+            self.end_records[(namespace, params['note_id'])] = params.copy()
+            return []
         if cypher.startswith('MERGE (m:KognosMeta'):
             if 'signal_sequence' in cypher:
                 ident = self.meta.get((namespace, 'signal_sequence'), 0) + 1
@@ -291,6 +302,9 @@ class FakeNeo4jDriver:
             self.meta[(namespace, params['key'])] = params['value']; return []
         if cypher.startswith('CREATE (p:KognosProposal'):
             self.proposals.append(clean(params)); return [{'id': params['proposal_id']}]
+        if 'MATCH (m:KognosMeta' in cypher and 'key: $key' in cypher:
+            value = self.meta.get((namespace, params['key']))
+            return [{'value': value}] if value is not None else []
         if 'MATCH (m:KognosMeta' in cypher:
             return [dict(key=k[1], value=v) for k, v in self.meta.items() if k[0] == namespace]
         if 'MATCH (s:KognosSignal' in cypher:
@@ -334,6 +348,8 @@ class FakeNeo4jDriver:
             return [dict(note_id=n['note_id'], content_hash=n['content_hash']) for n in self.notes.values() if owns(n) and n.get('indexed')]
         def allowed(n):
             if not owns(n) or not n.get('indexed'): return False
+            event = self.end_records.get((namespace, n['note_id']))
+            if event and _instant(params['recorded']) >= _instant(event['recorded_until']) and _instant(params['valid']) >= _instant(event['valid_to']): return False
             if params['collections'] is not None and n['collection'] not in params['collections']: return False
             if params['zones'] is not None and not set(n.get('zones', [])).intersection(params['zones']): return False
             if n['classification'] not in params['classifications'] or n['approval_status'] not in params['statuses']: return False
