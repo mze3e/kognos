@@ -1502,16 +1502,25 @@ def test_rereview6_poll_reports_sqlite_write_failure(tmp_path):
     db = tmp_path / 'index.db'
     index = SqliteIndex(db)
     try:
-        index.index_note(load_note(path, vault))
         writer = sqlite3.connect(db)
         try:
             writer.execute('BEGIN IMMEDIATE')
             index.conn.execute('PRAGMA busy_timeout=10')
             with pytest.raises(sqlite3.OperationalError):
-                FirmBrainService(index).list_signals_since(_caller())
+                index.index_note(load_note(path, vault))
+            statements = []
+            index.conn.set_trace_callback(statements.append)
+            assert FirmBrainService(index).list_signals_since(_caller())['signals'] == []
+            assert not any('INSERT' in statement.upper() for statement in statements)
+            index.conn.set_trace_callback(None)
         finally:
             writer.rollback()
             writer.close()
+        index.index_note(load_note(path, vault))
+        service = FirmBrainService(index)
+        page = service.list_signals_since(_caller())
+        assert len(page['signals']) == 1
+        assert service.list_signals_since(_caller(), page['cursor'])['signals'] == []
     finally:
         index.close()
 
@@ -1539,3 +1548,249 @@ def test_rereview6_neo4j_invalid_expiry_does_not_hide_valid_notes(tmp_path):
     assert {h.note_id for h in index.search_vector([1.0, 0.0], scope)} == {'good'}
     assert index.neighbours('good', filters=scope) == []
     assert {p['note_id'] for p in FirmBrainService(index).get_context_pack(_caller(), 'hello')['passages']} == {'good'}
+
+@pytest.mark.parametrize('kind', ['sqlite', 'postgres', 'neo4j'])
+def test_rereview6_widened_scope_recovers_durable_signals(tmp_path, kind):
+    from kognos import FirmBrainService
+    index = _live_index(kind, tmp_path)
+    try:
+        service = FirmBrainService(index)
+        service.emit_signal(_caller(collections=['other']), 'update', {'value': 1}, 'other', ['advisory'])
+        first = service.list_signals_since(_caller())
+        assert first['signals'] == []
+        later = service.list_signals_since(_caller(collections=['policies', 'other']), first['cursor'])
+        assert [s['payload']['value'] for s in later['signals']] == [1]
+        assert service.list_signals_since(_caller(collections=['policies', 'other']), later['cursor'])['signals'] == []
+    finally:
+        index.close()
+
+@pytest.mark.parametrize('kind', ['sqlite', 'postgres', 'neo4j'])
+@pytest.mark.parametrize('hidden', ['collection', 'draft'])
+def test_rereview6_hidden_note_cursor_is_compact_and_recoverable(tmp_path, kind, hidden):
+    from kognos import FirmBrainService
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    collection = 'other' if hidden == 'collection' else 'policies'
+    status = 'approved' if hidden == 'collection' else 'draft'
+    for i in range(1000):
+        (vault / f'n{i:04}.md').write_text(f'---\nontology_class: Signal\ncollection: {collection}\nzones: [advisory]\nclassification: internal\napproval_status: {status}\nrecorded_at: 2020-01-01\n---\nnote\n')
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(vault)
+        service = FirmBrainService(index)
+        first = service.list_signals_since(_caller())
+        assert first['signals'] == []
+        assert len(first['cursor']) < 200
+        from dataclasses import replace
+        widened = replace(_caller(collections=['policies', 'other']), allow_drafts=True)
+        later = service.list_signals_since(widened, first['cursor'], limit=1000)
+        assert len(later['signals']) == 1000
+    finally:
+        index.close()
+
+
+def test_rereview7_sqlite_poll_new_and_scheduled_events_query_only(tmp_path):
+    from kognos import FirmBrainService, SqliteIndex
+    from kognos.vault import load_note
+
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    path = vault / 'signal.md'
+    path.write_text('---\nontology_class: Signal\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01\nvalid_to: 2099-01-01\n---\nnote\n')
+    index = SqliteIndex(tmp_path / 'db')
+    try:
+        index.index_note(load_note(path, vault))
+        index.conn.execute('PRAGMA query_only=ON')
+        service = FirmBrainService(index)
+        first = service.list_signals_since(_caller())
+        assert [item['field'] for item in first['signals']] == ['recorded_at']
+        assert service.list_signals_since(_caller(), first['cursor'])['signals'] == []
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize('kind', ['sqlite', 'postgres', 'neo4j'])
+@pytest.mark.parametrize('changed', ['approval_status', 'collection', 'zones', 'classification'])
+def test_rereview7_delivered_note_visibility_changes_are_events(tmp_path, kind, changed):
+    from kognos import FirmBrainService
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    path = vault / 'signal.md'
+    values = dict(approval_status='approved', collection='policies', zones='[advisory]', classification='public')
+    def write():
+        path.write_text('---\nontology_class: Signal\nrecorded_at: 2020-01-01\n' +
+                        ''.join(f'{key}: {value}\n' for key, value in values.items()) + '---\nnote\n')
+    write()
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(vault)
+        service = FirmBrainService(index)
+        caller = _caller(collections=['policies', 'other'], zones=['advisory', 'other'], allow_drafts=True)
+        first = service.list_signals_since(caller)
+        assert len(first['signals']) == 1
+        values[changed] = dict(approval_status='draft', collection='other', zones='[other]', classification='internal')[changed]
+        write()
+        index.sync_vault(vault)
+        second = service.list_signals_since(caller, first['cursor'])
+        assert len(second['signals']) == 1
+        assert second['signals'][0]['note_id'] == 'signal'
+        assert service.list_signals_since(caller, second['cursor'])['signals'] == []
+    finally:
+        index.close()
+
+
+def test_rereview7_alternating_scopes_keep_cursor_bounded(tmp_path):
+    from kognos import FirmBrainService, SqliteIndex
+    index = SqliteIndex(tmp_path / 'db')
+    try:
+        service = FirmBrainService(index)
+        writer = _caller(collections=['policies', 'other'])
+        for i in range(1000):
+            collection = 'policies' if i % 2 == 0 else 'other'
+            service.emit_signal(writer, 'update', {'value': i}, collection, ['advisory'])
+        first = service.list_signals_since(_caller(), limit=1000)
+        assert len(first['signals']) == 500
+        assert len(first['cursor']) < 500
+        wider = _caller(collections=['policies', 'other'])
+        second = service.list_signals_since(wider, first['cursor'], limit=1000)
+        assert {s['payload']['value'] for s in second['signals']} == set(range(1, 1000, 2))
+        assert service.list_signals_since(wider, second['cursor'])['signals'] == []
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize('kind', ['sqlite', 'postgres', 'neo4j'])
+def test_rereview7_concurrent_pollers_see_visibility_change(tmp_path, kind):
+    import os
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+    from kognos import FirmBrainService, SqliteIndex
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    path = vault / 'signal.md'
+    def write(status):
+        path.write_text(f'---\nontology_class: Signal\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: {status}\nrecorded_at: 2020-01-01\n---\nnote\n')
+    write('approved')
+    index = _live_index(kind, tmp_path)
+    caller = _caller(allow_drafts=True)
+    try:
+        index.sync_vault(vault)
+        cursor = FirmBrainService(index).list_signals_since(caller)['cursor']
+        write('draft')
+        index.sync_vault(vault)
+        barrier = Barrier(3, timeout=30)
+        def poll():
+            if kind == 'sqlite':
+                worker = SqliteIndex(tmp_path / 'db')
+            elif kind == 'postgres':
+                from kognos.adapters.postgres import PostgresAgeIndexBackend
+                worker = PostgresAgeIndexBackend(dsn=os.environ['KOGNOS_TEST_POSTGRES_DSN'], graph_name=index.graph_name)
+            else:
+                from kognos.adapters.neo4j import Neo4jIndexBackend
+                worker = Neo4jIndexBackend(uri=os.environ['KOGNOS_TEST_NEO4J_URI'], auth=(os.environ.get('KOGNOS_TEST_NEO4J_USER', 'neo4j'), os.environ.get('KOGNOS_TEST_NEO4J_PASSWORD', '')), index_id=index.index_id)
+            try:
+                barrier.wait()
+                service = FirmBrainService(worker)
+                page = service.list_signals_since(caller, cursor)
+                assert len(page['signals']) == 1
+                assert service.list_signals_since(caller, page['cursor'])['signals'] == []
+            finally:
+                worker.close()
+        with ThreadPoolExecutor(max_workers=3) as pool:
+            list(pool.map(lambda _: poll(), range(3)))
+    finally:
+        index.close()
+
+
+def test_rereview7_postgres_read_only_transaction_and_timezones(tmp_path):
+    import os
+    reader_dsn = os.environ.get('KOGNOS_TEST_POSTGRES_READER_DSN')
+    if not reader_dsn:
+        pytest.skip('KOGNOS_TEST_POSTGRES_READER_DSN is not set')
+    psycopg = pytest.importorskip('psycopg')
+    from kognos import FirmBrainService
+    from kognos.adapters.postgres import PostgresAgeIndexBackend
+    from kognos.vault import load_note
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    path = vault / 'signal.md'
+    path.write_text('---\nontology_class: Signal\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01T00:00:00+00:00\n---\nnote\n')
+    index = _live_index('postgres', tmp_path)
+    try:
+        index.index_note(load_note(path, vault))
+        with psycopg.connect(reader_dsn) as conn:
+            conn.execute('BEGIN READ ONLY')
+            conn.execute("SET LOCAL TIME ZONE 'Asia/Singapore'")
+            reader = PostgresAgeIndexBackend(connection=conn, graph_name=index.graph_name)
+            first = FirmBrainService(reader).list_signals_since(_caller())
+            assert len(first['signals']) == 1
+            conn.execute('SAVEPOINT still_open')
+            with psycopg.connect(reader_dsn) as other_conn:
+                other_conn.execute('BEGIN READ ONLY')
+                other_conn.execute("SET LOCAL TIME ZONE 'America/New_York'")
+                other_reader = PostgresAgeIndexBackend(connection=other_conn, graph_name=index.graph_name)
+                assert FirmBrainService(other_reader).list_signals_since(_caller(), first['cursor'])['signals'] == []
+                other_conn.rollback()
+            conn.execute('ROLLBACK TO SAVEPOINT still_open')
+            conn.rollback()
+    finally:
+        index.close()
+
+
+def test_scope_changes_reapproval_and_visibility_are_delivered_once(tmp_path):
+    from kognos import FirmBrainService, SqliteIndex
+    from kognos.vault import load_note
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    path = vault / 'signal.md'
+    index = SqliteIndex(tmp_path / 'db')
+    def write(collection, approval):
+        path.write_text(f'---\nontology_class: Signal\ncollection: {collection}\nzones: [advisory]\nclassification: internal\napproval_status: {approval}\nrecorded_at: 2020-01-01\n---\nnote\n')
+        index.index_note(load_note(path, vault))
+    try:
+        service = FirmBrainService(index)
+        caller = _caller()
+        write('policies', 'approved')
+        first = service.list_signals_since(caller)
+        assert len(first['signals']) == 1
+        write('other', 'approved')
+        hidden = service.list_signals_since(caller, first['cursor'])
+        assert hidden['signals'] == []
+        write('policies', 'draft')
+        draft = service.list_signals_since(caller, hidden['cursor'])
+        assert draft['signals'] == []
+        write('policies', 'approved')
+        approved = service.list_signals_since(caller, draft['cursor'])
+        assert len(approved['signals']) == 1
+        assert service.list_signals_since(caller, approved['cursor'])['signals'] == []
+        wider = _caller(collections=['policies', 'other'])
+        # The historical event in the other collection is eligible after access widens.
+        recovered = service.list_signals_since(wider, approved['cursor'])
+        assert len(recovered['signals']) == 1
+        assert service.list_signals_since(wider, recovered['cursor'])['signals'] == []
+    finally:
+        index.close()
+
+
+def test_alternating_note_scopes_have_compact_recoverable_cursor(tmp_path):
+    from kognos import FirmBrainService, SqliteIndex
+    from kognos.vault import load_note
+    vault = tmp_path / 'vault'
+    vault.mkdir()
+    index = SqliteIndex(tmp_path / 'db')
+    try:
+        for i in range(300):
+            collection = 'policies' if i % 2 == 0 else 'other'
+            path = vault / f'{i}.md'
+            path.write_text(f'---\nontology_class: Signal\ncollection: {collection}\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01\n---\nnote\n')
+            index.index_note(load_note(path, vault))
+        service = FirmBrainService(index)
+        first = service.list_signals_since(_caller(), limit=300)
+        assert len(first['signals']) == 150
+        assert len(first['cursor']) < 500
+        wider = _caller(collections=['policies', 'other'])
+        second = service.list_signals_since(wider, first['cursor'], limit=300)
+        assert {item['note_id'] for item in second['signals']} == {str(i) for i in range(1, 300, 2)}
+        assert service.list_signals_since(wider, second['cursor'])['signals'] == []
+    finally:
+        index.close()

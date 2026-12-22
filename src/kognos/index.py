@@ -86,6 +86,7 @@ class SqliteIndex:
         CREATE TABLE IF NOT EXISTS end_records (note_id TEXT PRIMARY KEY, valid_to TEXT NOT NULL, recorded_until TEXT NOT NULL, event_json TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS note_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL, field TEXT NOT NULL, timestamp TEXT NOT NULL, UNIQUE(note_id, field, timestamp));
+        CREATE TABLE IF NOT EXISTS note_events_v2 (seq INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL, field TEXT NOT NULL, timestamp TEXT NOT NULL, scope TEXT);
         CREATE TABLE IF NOT EXISTS proposals (proposal_id TEXT PRIMARY KEY, caller_id TEXT, kind TEXT, payload TEXT, created_at TEXT);
         """)
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(edges)")}
@@ -100,6 +101,8 @@ class SqliteIndex:
             self.conn.execute("DELETE FROM metadata WHERE key='parser_version'")
         if not self.conn.execute("SELECT 1 FROM fts_rows LIMIT 1").fetchone():
             self.conn.execute("INSERT INTO fts_rows SELECT note_id, rowid FROM notes_fts")
+        if not self.conn.execute("SELECT 1 FROM note_events_v2 LIMIT 1").fetchone():
+            self.conn.execute("INSERT INTO note_events_v2 (seq,note_id,field,timestamp) SELECT seq,note_id,field,timestamp FROM note_events")
         self.conn.commit()
 
     def get_note(self, note_id: str) -> dict[str, Any] | None:
@@ -117,17 +120,22 @@ class SqliteIndex:
         return [self.get_note(row[0]) for row in self.conn.execute("SELECT note_id FROM notes")]
 
     def sync_note_events(self):
-        events = current_note_events(self.list_signal_notes())
-        known = {(r['note_id'], r['field'], r['timestamp']) for r in self.list_note_events()}
-        events = [e for e in events if (e['note_id'], e['field'], e['timestamp']) not in known]
-        if not events:
+        for note in self.list_signal_notes():
+            self._record_note_events(note)
+
+    def _record_note_events(self, note):
+        if not note:
             return
-        with self.conn:
-            for event in events:
-                self.conn.execute("INSERT OR IGNORE INTO note_events (note_id, field, timestamp) VALUES (?,?,?)", (event["note_id"], event["field"], event["timestamp"]))
+        scope = json.dumps([note.get("collection"), sorted(note.get("zones") or []), note.get("classification"), note.get("approval_status")], separators=(",", ":"))
+        for event in current_note_events([note], include_future=True):
+            row = self.conn.execute("SELECT scope FROM note_events_v2 WHERE note_id=? AND field=? AND timestamp=? ORDER BY seq DESC LIMIT 1", (event["note_id"], event["field"], event["timestamp"])).fetchone()
+            if row and row[0] is None:
+                self.conn.execute("UPDATE note_events_v2 SET scope=? WHERE note_id=? AND field=? AND timestamp=? AND scope IS NULL", (scope, event["note_id"], event["field"], event["timestamp"]))
+            elif not row or row[0] != scope:
+                self.conn.execute("INSERT INTO note_events_v2 (note_id,field,timestamp,scope) VALUES (?,?,?,?)", (event["note_id"], event["field"], event["timestamp"], scope))
 
     def list_note_events(self, after=0):
-        return [dict(row) for row in self.conn.execute("SELECT seq, note_id, field, timestamp FROM note_events WHERE seq>? ORDER BY seq", (after,))]
+        return [dict(row) for row in self.conn.execute("SELECT seq, note_id, field, timestamp, scope FROM note_events_v2 WHERE seq>? ORDER BY seq", (after,))]
 
     def list_signals(self, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
         rows = self.conn.execute("SELECT * FROM signals WHERE id>? ORDER BY id LIMIT ?", (after_id, limit))
@@ -279,6 +287,7 @@ class SqliteIndex:
         if f.supersedes:
             link = extract_links("", note.note_id, f.supersedes)[0]
             self.conn.execute("INSERT INTO edges (source_id,target_id,relation,classification,anchor) VALUES (?,?,?,?,?)", (link.source_id, link.target, link.relation, f.classification, "__preamble__"))
+        self._record_note_events(self.get_note(note.note_id))
         self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('last_indexed_at',?)", (now,))
 
     def index_note(self, note: VaultNote, embedding: Sequence[float] | None = None) -> None:
@@ -469,7 +478,8 @@ class SqliteIndex:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))
         if ledger_conflict:
             raise ValueError("Invalid closure ledger")
-        self.sync_note_events()
+        with self.conn:
+            self.sync_note_events()
         return summary
 
     incremental_index = sync_vault

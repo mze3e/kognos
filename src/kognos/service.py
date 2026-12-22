@@ -6,6 +6,7 @@ The caller context must be supplied by a trusted Kognita integration.
 from __future__ import annotations
 
 import base64
+from bisect import bisect_right
 import json
 import math
 import re
@@ -19,6 +20,34 @@ from .index import IndexBackend
 from .vault import _instant
 from .models import CallerContext, CatalogFilter, TruthMapEntry, classification_at_most
 from .writeback import decide, validate_tier, end_times
+
+
+def _ranges(values):
+    result = []
+    for value in sorted(set(values)):
+        if result and value == result[-1][1] + 1:
+            result[-1][1] = value
+        else:
+            result.append([value, value])
+    return result
+
+
+def _validate_ranges(ranges, after):
+    if not isinstance(ranges, list):
+        raise ValueError("Invalid cursor")
+    previous = 0
+    for pair in ranges:
+        if (not isinstance(pair, list) or len(pair) != 2 or
+                any(not isinstance(n, int) or isinstance(n, bool) for n in pair) or
+                pair[0] <= previous or pair[1] < pair[0] or pair[1] > after):
+            raise ValueError("Invalid cursor")
+        previous = pair[1]
+    return ranges
+
+
+def _in_ranges(value, ranges):
+    position = bisect_right(ranges, [value, float("inf")]) - 1
+    return position >= 0 and value <= ranges[position][1]
 
 
 class KognosError(Exception): pass
@@ -214,16 +243,37 @@ class FirmBrainService:
         durable_after = 0
         pending = []
         note_pending = []
+        note_ranges = []
+        pending_ranges = []
         legacy_after = None
+        scopes = {}
+        note_scopes = {}
+        scoped = not cursor
         if isinstance(cursor, str) and cursor.startswith("v7:"):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
-                if not isinstance(state, dict) or set(state) - {"note_after", "durable_after", "pending", "note_pending"}:
+                if not isinstance(state, dict) or set(state) - {"note_after", "durable_after", "pending", "note_pending", "note_ranges", "pending_ranges", "scopes", "note_scopes"}:
                     raise ValueError
                 note_after = state.get("note_after") or 0
                 durable_after = state.get("durable_after") or 0
+                scoped = "scopes" in state
+                scopes = state.get("scopes", {})
+                note_scopes = state.get("note_scopes", {})
+                if not isinstance(note_scopes, dict):
+                    raise ValueError
+                if not isinstance(scopes, dict):
+                    raise ValueError
+                for key, value in list(scopes.items()) + list(note_scopes.items()):
+                    if not isinstance(key, str) or not isinstance(value, list) or len(value) != 2 or not isinstance(value[0], int) or isinstance(value[0], bool) or value[0] < 0:
+                        raise ValueError
+                    _validate_ranges(value[1], value[0])
+                    parts = json.loads(key)
+                    if not isinstance(parts, list) or len(parts) != 4:
+                        raise ValueError
                 pending = state.get("pending") or []
                 note_pending = state.get("note_pending") or []
+                note_ranges = _validate_ranges(state.get("note_ranges", []), note_after)
+                pending_ranges = _validate_ranges(state.get("pending_ranges", []), durable_after)
                 if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in (note_after, durable_after)):
                     raise ValueError
                 if not isinstance(pending, list) or any(not isinstance(item, int) or isinstance(item, bool) or item <= 0 for item in pending):
@@ -253,8 +303,6 @@ class FirmBrainService:
                 stamp = str(stamp)
             return (stamp, str(item.get("note_id") or item.get("id") or ""), str(item.get("field") or item.get("event_type") or ""))
 
-        if hasattr(self.index, "sync_note_events"):
-            self.index.sync_note_events()
         if hasattr(self.index, "list_note_events"):
             stored = self.index.list_note_events(0)
         else:
@@ -277,48 +325,127 @@ class FirmBrainService:
             position = (_instant(legacy_after[0]), *legacy_after[1:])
             note_pending = [event["seq"] for event in stored if (_instant(event["timestamp"]), event["note_id"], event["field"]) > position or event_key(event) not in visible_notes]
         legacy = []
-        deferred_notes = set(note_pending)
+        deferred_notes = set(note_pending) | {event["seq"] for event in stored if _in_ranges(event["seq"], note_ranges)}
         scan_notes = note_after
         more_notes = False
+        # Cursors created before scoped watermarks keep their original semantics.
+        scoped_notes = scoped and (not cursor or "note_scopes" in state)
+        note_deferred = {}
         for event in stored:
-            if event["seq"] <= note_after and event["seq"] not in deferred_notes:
-                continue
+            scope = event.get("scope")
+            key = scope or json.dumps([None, [], None, None], separators=(",", ":"))
+            if scoped_notes and scope:
+                collection, zones, classification, approval = json.loads(scope)
+                try:
+                    allowed = (collection in caller.collections and bool(set(zones).intersection(caller.zones))
+                               and classification_at_most(classification, caller.max_classification)
+                               and (approval == "approved" or caller.allow_drafts and approval == "draft"))
+                except (ValueError, TypeError):
+                    allowed = False
+                if not allowed:
+                    continue
+                scope_after, scope_ranges = note_scopes.get(key, [0, []])
+                if event["seq"] <= scope_after and not _in_ranges(event["seq"], scope_ranges):
+                    continue
+                if key not in note_deferred:
+                    note_deferred[key] = {e["seq"] for e in stored if _in_ranges(e["seq"], scope_ranges)}
+                deferred = note_deferred[key]
+            else:
+                if event["seq"] <= note_after and event["seq"] not in deferred_notes:
+                    continue
+                deferred = deferred_notes
             item = visible_notes.get(event_key(event))
+            if scope:
+                collection, zones, classification, approval = json.loads(scope)
+                if not (collection in caller.collections and set(zones).intersection(caller.zones)
+                        and classification_at_most(classification, caller.max_classification)
+                        and (approval == "approved" or caller.allow_drafts and approval == "draft")):
+                    item = None
             if item and (not as_of or _instant(item["timestamp"]) <= instant):
                 if len(legacy) == limit:
                     more_notes = True
                     break
                 legacy.append({**item, "seq": event["seq"]})
-                deferred_notes.discard(event["seq"])
+                deferred.discard(event["seq"])
             else:
-                deferred_notes.add(event["seq"])
-            scan_notes = max(scan_notes, event["seq"])
+                deferred.add(event["seq"])
+            if scoped_notes and scope:
+                note_scopes[key] = [max(scope_after, event["seq"]), _ranges(deferred)]
+            else:
+                scan_notes = max(scan_notes, event["seq"])
         note_take = min(len(legacy), limit)
         page = legacy[:note_take]
         note_after = scan_notes
-        durable = self._durable_signals_since(caller, {"after": durable_after, "pending": pending}, limit=max(1, limit - note_take), instant=instant)
+        durable_cursor = {"scopes": scopes} if scoped else {"after": durable_after, "pending": pending, "ranges": pending_ranges}
+        durable = self._durable_signals_since(caller, durable_cursor, limit=max(1, limit - note_take), instant=instant)
         if note_take < limit:
             page.extend(durable["signals"])
         else:
-            durable = {"signals": [], "next_cursor": "", "has_more": bool(self._durable_signals_since(caller, {"after": durable_after, "pending": pending}, limit=1, instant=instant)["signals"])}
-        durable_state = {"after": durable_after, "pending": pending}
+            durable = {"signals": [], "next_cursor": "", "has_more": bool(self._durable_signals_since(caller, durable_cursor, limit=1, instant=instant)["signals"])}
+        durable_state = {"after": durable_after, "pending": pending, "ranges": pending_ranges}
         if durable.get("next_cursor", "").startswith("v2:"):
             durable_state = json.loads(base64.urlsafe_b64decode(durable["next_cursor"][3:].encode()).decode())
         state = {"note_after": note_after, "durable_after": durable_state.get("after", durable_after), "pending": durable_state.get("pending") or []}
+        if scoped:
+            state["scopes"] = durable_state.get("scopes", scopes)
+            if scoped_notes:
+                state["note_scopes"] = note_scopes
+        if durable_state.get("ranges"):
+            state["pending_ranges"] = durable_state["ranges"]
         if deferred_notes:
-            state["note_pending"] = sorted(deferred_notes)
+            state["note_ranges"] = _ranges(deferred_notes)
         has_more = more_notes or bool(durable.get("has_more")) or (note_take == limit and bool(durable.get("signals") or durable.get("has_more")))
         next_cursor = "v7:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
         return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
 
     def _durable_signals_since(self, caller, cursor, *, limit, instant):
         pending = []
+        ranges = []
+        if isinstance(cursor, dict) and "scopes" in cursor:
+            scopes = {key: [value[0], [pair[:] for pair in value[1]]] for key, value in cursor["scopes"].items()}
+            visible = []
+            has_more = False
+            rows = self.index.list_signals(0, 2**31-1)
+            deferred_by_scope = {}
+            for signal in rows:
+                sid = signal["id"]
+                scope = [signal.get("collection"), sorted(signal.get("zones") or []), signal.get("classification"), signal.get("approval_status")]
+                key = json.dumps(scope, separators=(",", ":"))
+                try:
+                    allowed = (scope[0] in caller.collections and bool(set(scope[1]).intersection(caller.zones))
+                               and classification_at_most(scope[2], caller.max_classification)
+                               and (scope[3] == "approved" or caller.allow_drafts and scope[3] == "draft"))
+                except (ValueError, TypeError):
+                    allowed = False
+                if not allowed:
+                    continue
+                after, ranges_for_scope = scopes.get(key, [0, []])
+                if sid <= after and not _in_ranges(sid, ranges_for_scope):
+                    continue
+                future = not self._signal_visible(caller, signal, instant)
+                if not future and len(visible) == limit:
+                    has_more = True
+                    break
+                if key not in deferred_by_scope:
+                    deferred_by_scope[key] = {row["id"] for row in rows if _in_ranges(row["id"], ranges_for_scope)}
+                deferred = deferred_by_scope[key]
+                if future:
+                    deferred.add(sid)
+                else:
+                    visible.append(signal)
+                    deferred.discard(sid)
+                scopes[key] = [max(after, sid), _ranges(deferred)]
+            state = {"after": 0, "pending": [], "scopes": scopes}
+            next_cursor = "v2:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
+            return {"signals": visible, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
         if isinstance(cursor, dict):
             after, pending = cursor.get("after", 0), cursor.get("pending") or []
+            ranges = _validate_ranges(cursor.get("ranges", []), after)
         elif isinstance(cursor, str) and cursor.startswith("v2:"):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
-                after, pending = state["after"], state["pending"]
+                after, pending = state["after"], state.get("pending", [])
+                ranges = _validate_ranges(state.get("ranges", []), after)
                 if not isinstance(after, int) or after < 0 or not isinstance(pending, list) or any(not isinstance(i, int) or i <= 0 or i > after for i in pending):
                     raise ValueError
             except Exception as exc:
@@ -332,9 +459,9 @@ class FirmBrainService:
         else:
             raise ValueError("Invalid cursor")
         rows = self.index.list_signals(0, 2**31-1)
-        candidates = [x for x in rows if x["id"] > after or x["id"] in pending]
+        candidates = [x for x in rows if x["id"] > after or x["id"] in pending or _in_ranges(x["id"], ranges)]
         visible = []
-        deferred = set(pending)
+        deferred = set(pending) | {x["id"] for x in rows if _in_ranges(x["id"], ranges)}
         scan = after
         has_more = False
         for signal in candidates:
@@ -344,10 +471,7 @@ class FirmBrainService:
             except (ValueError, TypeError):
                 future = False
             if future:
-                if self._signal_visible(caller, signal, datetime.max.replace(tzinfo=timezone.utc)):
-                    deferred.add(sid)
-                else:
-                    deferred.discard(sid)
+                deferred.add(sid)
                 scan = max(scan, sid)
                 continue
             if self._signal_visible(caller, signal, instant):
@@ -355,9 +479,13 @@ class FirmBrainService:
                     has_more = True
                     break
                 visible.append(signal)
-            deferred.discard(sid)
+                deferred.discard(sid)
+            else:
+                deferred.add(sid)
             scan = max(scan, sid)
-        state = {"after": scan, "pending": sorted(deferred)}
+        state = {"after": scan, "pending": sorted(deferred) if len(deferred) <= 32 else []}
+        if len(deferred) > 32:
+            state["ranges"] = _ranges(deferred)
         next_cursor = "v2:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
         return {"signals": visible, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
 

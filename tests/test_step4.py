@@ -126,14 +126,14 @@ class FakePostgresConnection:
         CREATE TABLE kognos_meta (graph_name text not null, key text, value text, primary key(graph_name,key));
         CREATE TABLE kognos_signals (id integer primary key autoincrement, graph_name text not null, event_type text, payload text, created_at text);
         CREATE TABLE kognos_proposals (proposal_id text, graph_name text not null, kind text, payload text, submitted_by text, status text, created_at text, primary key(graph_name,proposal_id));
-        CREATE TABLE kognos_note_events (graph_name text not null, seq integer primary key autoincrement, note_id text, field text, timestamp text, unique(graph_name, note_id, field, timestamp));
+        CREATE TABLE kognos_note_events (graph_name text not null, seq integer primary key autoincrement, note_id text, field text, timestamp text, scope text);
         ''')
 
     def execute(self, sql, params=()):
         import json
         import math
         self.calls.append((sql, params))
-        if sql.startswith(('CREATE ', 'LOAD ', 'SET search_path', 'SELECT ag_catalog.create_graph', 'SELECT * FROM ag_catalog.cypher')):
+        if sql.startswith(('CREATE ', 'ALTER TABLE kognos_note_events', 'SELECT pg_advisory_xact_lock', 'LOAD ', 'SET search_path', 'SELECT ag_catalog.create_graph', 'SELECT * FROM ag_catalog.cypher')):
             return self.db.execute('SELECT 1 WHERE 0')
         if 'to_tsvector' in sql or '<=>' in sql:
             rows = self.db.execute('''SELECT n.note_id,n.path,s.anchor,n.title,s.classification,n.content_hash,s.body,s.heading,v.embedding
@@ -286,12 +286,13 @@ class FakeNeo4jDriver:
         def key(note_id): return note_id if namespace == 'kognos_default' else (namespace, note_id)
         def owns(n): return n.get('index_id', 'kognos_default') == namespace
         def clean(props): return {k: v for k, v in props.items() if v is not None}
-        if cypher.startswith('CREATE CONSTRAINT'): return []
+        if cypher.startswith(('CREATE CONSTRAINT', 'DROP CONSTRAINT')): return []
         if cypher.startswith('MATCH (e:KognosNoteEvent'):
-            return [dict(seq=e['seq'], note_id=e['note_id'], field=e['field'], timestamp=e['timestamp']) for e in self.note_events if e['index_id'] == namespace and e['seq'] > params['after']]
+            return [dict(seq=e['seq'], note_id=e['note_id'], field=e['field'], timestamp=e['timestamp'], scope=e.get('scope')) for e in self.note_events if e['index_id'] == namespace and e['seq'] > params['after']]
         if cypher.startswith("MERGE (m:KognosMeta {index_id: $index_id, key: 'note_event_seq'})"):
             for event in params['events']:
-                if not any(e['index_id'] == namespace and all(e[k] == event[k] for k in ('note_id', 'field', 'timestamp')) for e in self.note_events):
+                previous = [e for e in self.note_events if e['index_id'] == namespace and all(e[k] == event[k] for k in ('note_id', 'field', 'timestamp'))]
+                if not previous or previous[-1].get('scope') != event.get('scope'):
                     seq = self.meta.get((namespace, 'note_event_seq'), 0) + 1
                     self.meta[(namespace, 'note_event_seq')] = seq
                     self.note_events.append({**event, 'index_id': namespace, 'seq': seq})

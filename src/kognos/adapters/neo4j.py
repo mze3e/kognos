@@ -68,7 +68,7 @@ class Neo4jIndexBackend:
         self._run('CREATE CONSTRAINT kognos_note_identity IF NOT EXISTS FOR (n:KognosNote) REQUIRE (n.index_id, n.note_id) IS UNIQUE')
         self._run('CREATE CONSTRAINT kognos_section_identity IF NOT EXISTS FOR (s:KognosSection) REQUIRE (s.index_id, s.note_id, s.anchor) IS UNIQUE')
         self._run('CREATE CONSTRAINT kognos_meta_identity IF NOT EXISTS FOR (m:KognosMeta) REQUIRE (m.index_id, m.key) IS UNIQUE')
-        self._run('CREATE CONSTRAINT kognos_note_event_identity IF NOT EXISTS FOR (e:KognosNoteEvent) REQUIRE (e.index_id, e.note_id, e.field, e.timestamp) IS UNIQUE')
+        self._run('DROP CONSTRAINT kognos_note_event_identity IF EXISTS')
 
     def _transaction(self, action):
         with self.driver.session(database=self.database) as session:
@@ -108,6 +108,8 @@ class Neo4jIndexBackend:
             raise ValueError('Stored vectors require the matching embedding provider and dimensions')
 
     def index_note(self, note, vectors=None, *, embedding=None, model_signature=None):
+        if self._tx is None:
+            return self._transaction(lambda: self.index_note(note, vectors, embedding=embedding, model_signature=model_signature))
         if embedding is not None:
             if vectors is not None: raise ValueError('Specify one vector input')
             vectors = embedding
@@ -165,6 +167,8 @@ WITH n
 CALL { WITH n UNWIND $sections AS section MERGE (s:KognosSection {index_id: $index_id, note_id: section.note_id, anchor: section.anchor}) SET s = section MERGE (n)-[:HAS_SECTION]->(s) RETURN count(*) AS section_count }
 CALL { WITH n UNWIND $edges AS edge MERGE (target:KognosNote {index_id: $index_id, note_id: edge.target}) MERGE (n)-[e:LINKS_TO {link_type: edge.link_type, anchor: edge.anchor}]->(target) SET e.classification = edge.classification RETURN count(*) AS edge_count }
 RETURN n.note_id AS note_id''', dict(note_id=note.note_id, props=props, sections=sections, edges=edge_data))
+        if f.ontology_class == 'Signal':
+            self._record_note_events(self.get_note(note.note_id))
 
     def remove_note(self, note_id):
         rows = self._run('''MATCH (n:KognosNote {index_id: $index_id, note_id: $note_id})
@@ -313,23 +317,30 @@ RETURN note_count, section_count, edge_count, vector_count''')
         return [dict(r['item']) for r in rows]
 
     def sync_note_events(self):
+        for note in self.list_signal_notes():
+            self._record_note_events(note)
+
+    def _record_note_events(self, note):
         from kognos.vault import current_note_events
-        known = {(e['note_id'], e['field'], e['timestamp']) for e in self.list_note_events()}
-        events = [e for e in current_note_events(self.list_signal_notes()) if (e['note_id'], e['field'], e['timestamp']) not in known]
+        scope = json.dumps([note.get('collection'), sorted(note.get('zones') or []), note.get('classification'), note.get('approval_status')], separators=(',', ':'))
+        events = [{**event, 'timestamp': _instant(event['timestamp']).isoformat(), 'scope': scope} for event in current_note_events([note], include_future=True)]
         if not events:
             return
+        # The metadata write locks the sequence for the whole transaction.
         self._run('''MERGE (m:KognosMeta {index_id: $index_id, key: 'note_event_seq'})
 SET m.value = coalesce(toInteger(m.value), 0)
 WITH m UNWIND $events AS event
-MERGE (e:KognosNoteEvent {index_id: $index_id, note_id: event.note_id, field: event.field, timestamp: event.timestamp})
-ON CREATE SET e.seq = -1
-FOREACH (_ IN CASE WHEN e.seq = -1 THEN [1] ELSE [] END |
-  SET e.seq = m.value + 1 SET m.value = e.seq)
-RETURN count(e) AS count''', {'events': events})
+OPTIONAL MATCH (old:KognosNoteEvent {index_id: $index_id, note_id: event.note_id, field: event.field, timestamp: event.timestamp})
+WITH m, event, old ORDER BY old.seq DESC
+WITH m, event, head(collect(old)) AS prior
+FOREACH (_ IN CASE WHEN prior IS NOT NULL AND prior.scope IS NULL THEN [1] ELSE [] END | SET prior.scope = event.scope)
+FOREACH (_ IN CASE WHEN prior IS NULL OR prior.scope <> event.scope THEN [1] ELSE [] END |
+  SET m.value = m.value + 1
+  CREATE (:KognosNoteEvent {index_id: $index_id, note_id: event.note_id, field: event.field, timestamp: event.timestamp, scope: event.scope, seq: m.value}))
+RETURN count(event) AS count''', {'events': events})
 
     def list_note_events(self, after=0):
-        rows = self._run('MATCH (e:KognosNoteEvent {index_id: $index_id}) WHERE e.seq > $after RETURN e.seq AS seq, e.note_id AS note_id, e.field AS field, e.timestamp AS timestamp ORDER BY e.seq', {'after': after})
-        return rows
+        return self._run('MATCH (e:KognosNoteEvent {index_id: $index_id}) WHERE e.seq > $after RETURN e.seq AS seq, e.note_id AS note_id, e.field AS field, e.timestamp AS timestamp, e.scope AS scope ORDER BY e.seq', {'after': after})
 
     def list_signal_notes(self):
         rows = self._run("MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND n.ontology_class = 'Signal' RETURN properties(n) AS item ORDER BY n.note_id")
@@ -488,11 +499,11 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
                 meta_rows.append(('parser_version', '6'))
             for key, value in meta_rows:
                 self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': key, 'value': value})
+            self.sync_note_events()
             return summary
         summary = self._transaction(sync)
         if ledger_conflict:
             raise ValueError('Invalid closure ledger')
-        self.sync_note_events()
         return summary
 
     def _emit_closure_signal(self, event, closures=None):

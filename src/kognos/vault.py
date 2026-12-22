@@ -256,17 +256,17 @@ def is_active_at(note_or_fm: VaultNote | NoteFrontMatter, as_of_valid: str | Non
     return True
 
 
-def current_note_events(notes):
+def current_note_events(notes, *, include_future=False):
     from datetime import datetime, timezone
     now = datetime.now(timezone.utc)
     events = []
     for note in notes:
         if not note:
             continue
-        if note.get("recorded_at") and _instant(note["recorded_at"]) > now:
+        if not include_future and note.get("recorded_at") and _instant(note["recorded_at"]) > now:
             continue
         for field in ("recorded_at", "valid_to", "recorded_until"):
-            if note.get(field) and _instant(note[field]) <= now:
+            if note.get(field) and (include_future or _instant(note[field]) <= now):
                 events.append({"note_id": note["note_id"], "field": field, "timestamp": note[field]})
         if note.get("supersedes") and note.get("recorded_at"):
             events.append({"note_id": note["note_id"], "field": "supersedes", "timestamp": note["recorded_at"]})
