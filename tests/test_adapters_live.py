@@ -36,7 +36,7 @@ def live_backend(request):
 def test_live_service_and_storage(live_backend, setup):
     vault, _, caller = setup
     (vault / 'signal.md').write_text('---\nontology_class: Signal\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01T08:00:00+08:00\n---\nhello\n')
-    (vault / 'play.md').write_text('---\nplaybook_key: sample\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
+    (vault / 'play.md').write_text('---\nplaybook_key: sample\npublished_at: 2020-01-01\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
     for path in vault_paths(vault): live_backend.index_note(load_note(path, vault))
     assert live_backend.get_note('play')['valid_to'] is None
     from kognos.vault import _instant
@@ -123,6 +123,8 @@ def test_live_postgres_rollback_and_non_superuser(live_backend):
         pytest.fail(f'non-superuser connect failed: {exc}')
     try:
         other.get_note('missing')
+        other.record_signal('reader-write', {'ok': True})
+        assert other.list_signals()
     finally:
         other.close()
 
@@ -139,4 +141,52 @@ def test_live_neo4j_space_separated_closure_dates(live_backend, tmp_path):
     write_end_record(vault, {'note_id': 'a', 'valid_to': '2023-01-01 10:00', 'recorded_until': '2024-01-01'})
     live_backend.sync_vault(vault)
     live_backend.filter_catalog(CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal', as_of_valid='2023-01-02', as_of_recorded='2024-01-02'))
+
+
+def test_live_postgres_upgrade_from_step4_tables(live_backend, tmp_path):
+    if not hasattr(live_backend, 'conn'):
+        pytest.skip('postgres only')
+    import os
+    from kognos.adapters.postgres import PostgresAgeIndexBackend
+    graph = live_backend.graph_name + '_up'
+    upgraded = PostgresAgeIndexBackend(dsn=os.environ['KOGNOS_TEST_POSTGRES_DSN'], graph_name=graph)
+    try:
+        upgraded.ensure_schema()
+        vault = tmp_path / 'vault'
+        vault.mkdir()
+        (vault / 'a.md').write_text('---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
+        upgraded.sync_vault(vault)
+        tables = ('kognos_notes', 'kognos_sections', 'kognos_edges', 'kognos_vectors', 'kognos_signals', 'kognos_proposals', 'kognos_end_records', 'kognos_meta')
+        for table in tables:
+            if upgraded.conn.execute("SELECT to_regclass(%s)", (f'ag_catalog.{table}',)).fetchone()[0]:
+                upgraded.conn.execute(f'DROP TABLE ag_catalog.{table} CASCADE')
+            if upgraded.conn.execute("SELECT to_regclass(%s)", (f'public.{table}',)).fetchone()[0]:
+                upgraded.conn.execute(f'ALTER TABLE public.{table} SET SCHEMA ag_catalog')
+        upgraded.conn.commit()
+        upgraded.ensure_schema()
+        assert upgraded.get_note('a')['note_id'] == 'a'
+        assert upgraded.conn.execute("SELECT to_regclass('public.kognos_notes')").fetchone()[0]
+        assert upgraded.conn.execute("SELECT to_regclass('ag_catalog.kognos_notes')").fetchone()[0] is None
+    finally:
+        upgraded.close()
+
+
+def test_live_postgres_constructor_does_not_commit_caller_transaction(live_backend):
+    if not hasattr(live_backend, 'conn'):
+        pytest.skip('postgres only')
+    import os
+    import psycopg
+    from kognos.adapters.postgres import PostgresAgeIndexBackend
+    conn = psycopg.connect(os.environ['KOGNOS_TEST_POSTGRES_DSN'])
+    try:
+        conn.execute('CREATE TABLE IF NOT EXISTS kognos_tx_probe (id integer)')
+        conn.commit()
+        conn.execute('INSERT INTO kognos_tx_probe VALUES (1)')
+        backend = PostgresAgeIndexBackend(connection=conn, graph_name=live_backend.graph_name)
+        conn.rollback()
+        assert conn.execute('SELECT count(*) FROM kognos_tx_probe').fetchone()[0] == 0
+        backend.conn = conn
+    finally:
+        conn.close()
+
 

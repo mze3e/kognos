@@ -25,6 +25,7 @@ AND (n.valid_to IS NULL OR datetime($valid) < datetime(n.valid_to))
 AND (n.recorded_at IS NULL OR datetime(n.recorded_at) <= datetime($recorded))
 AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(n.recorded_until))
 AND (n.expires_at IS NULL OR datetime(n.expires_at) > datetime())
+AND (n.run_id IS NULL OR n.expires_at IS NOT NULL OR n.source_ref IS NOT NULL)
 AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_id}) WHERE datetime($recorded) >= datetime(c.recorded_until) AND datetime($valid) >= datetime(c.valid_to) }"""
 
 
@@ -127,6 +128,8 @@ class Neo4jIndexBackend:
             if props[key]: props[key] = _instant(props[key]).isoformat()
         if f.extra.get('expires_at'):
             props['expires_at'] = _instant(f.extra['expires_at']).isoformat()
+        if f.extra.get('run_id'):
+            props['run_id'] = f.extra['run_id']
         props.update(index_id=self.index_id, note_id=note.note_id, path=str(note.path), title=f.title or note.note_id,
                      content_hash=note.content_hash, body=note.body, raw_text=note.raw_text, indexed=True)
         sections = [dict(index_id=self.index_id, position=i, note_id=note.note_id, anchor=s.anchor, heading=s.heading, level=s.level,
@@ -251,8 +254,13 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge 
     def rebuild_from_vault(self, vault_path):
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
-        records = self._validated_ledger(root)
-        notes = [load_note(path, root) for path in vault_paths(root)]
+        records = self._validated_ledger(root, accept_vault=True)
+        notes = []
+        for path in vault_paths(root):
+            try:
+                notes.append(load_note(path, root))
+            except Exception:
+                continue
         def rebuild():
             self._run('MATCH (s:KognosSection {index_id: $index_id}) DETACH DELETE s')
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
@@ -311,13 +319,14 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         self._run('CREATE (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id, kind: $kind, payload: $payload, submitted_by: $submitted_by, status: $status, created_at: $created_at}) RETURN p.proposal_id AS id', {**item, 'payload': json.dumps(payload)})
         return item
 
-    def _validated_ledger(self, root):
+    def _validated_ledger(self, root, *, accept_vault=False):
         try:
             records = read_end_records(root)
-            for event in records:
-                existing = self.get_end_record(event['note_id'])
-                if existing and existing != event:
-                    raise ValueError('Conflicting end records')
+            if not accept_vault:
+                for event in records:
+                    existing = self.get_end_record(event['note_id'])
+                    if existing and existing != event:
+                        raise ValueError('Conflicting end records')
         except Exception as exc:
             self._ledger_error = str(exc)
             self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
@@ -329,6 +338,13 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
     def get_vault_root(self):
         rows = self._run('MATCH (m:KognosMeta {index_id: $index_id, key: $key}) RETURN m.value AS value', {'key': 'vault_root'})
         return rows[0]['value'] if rows else None
+
+    def mark_proposal_applied(self, proposal_id):
+        row = self.get_proposal(proposal_id)
+        if not row:
+            raise ValueError('Proposal unavailable')
+        payload = {**row['payload'], '_applied': True}
+        self._run('MATCH (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id}) SET p.payload = $payload', {'proposal_id': proposal_id, 'payload': json.dumps(payload)})
 
     def get_proposal(self, proposal_id):
         rows = self._run('MATCH (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id}) RETURN properties(p) AS item', {'proposal_id': proposal_id})
@@ -373,18 +389,24 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
     def sync_vault(self, vault_root):
         root = Path(vault_root).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
-        records = self._validated_ledger(root)
+        try:
+            records = self._validated_ledger(root)
+            ledger_conflict = False
+        except ValueError:
+            records = []
+            ledger_conflict = True
         start = time.perf_counter()
         def sync():
             rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
             meta = {r['key']: r['value'] for r in rows}
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
-            known = {row['note_id'] for row in self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) RETURN e.note_id AS note_id')}
-            self.sync_end_records(records)
-            for event in records:
-                if event['note_id'] not in known:
-                    self._emit_closure_signal(event)
+            if not ledger_conflict:
+                known = {row['note_id'] for row in self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) RETURN e.note_id AS note_id')}
+                self.sync_end_records(records)
+                for event in records:
+                    if event['note_id'] not in known:
+                        self._emit_closure_signal(event)
             rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true RETURN n.note_id AS note_id, n.content_hash AS content_hash')
             existing = {r['note_id']: r['content_hash'] for r in rows}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
@@ -392,13 +414,20 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             for note_id in sorted(existing.keys() - paths.keys()):
                 self.remove_note(note_id); summary['removed'] += 1
             for note_id, path in paths.items():
-                note = load_note(path, root)
+                try:
+                    note = load_note(path, root)
+                except Exception as exc:
+                    self.remove_note(note_id)
+                    summary['failed'].append({'path': path.relative_to(root).as_posix(), 'error': str(exc)})
+                    continue
                 if existing.get(note_id) == note.content_hash: summary['unchanged'] += 1
                 else:
                     self.index_note(note); summary['updated' if note_id in existing else 'added'] += 1
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
             for key, value in [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
                 self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': key, 'value': value})
+            if ledger_conflict:
+                raise ValueError('Invalid closure ledger')
             return summary
         return self._transaction(sync)
 

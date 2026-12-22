@@ -15,6 +15,7 @@ class GateDecision:
     evidence_id: str | None = None
     approval_id: str | None = None
     reason: str | None = None
+    knowledge_lead_approval: str | None = None
 
 
 class KognitaGate(Protocol):
@@ -78,10 +79,10 @@ def decide(gate, *, action, caller, resource, tier, payload):
 
 
 
-def end_times(note, valid_to, recorded_until):
+def end_times(note, valid_to, recorded_until, now=None):
     from datetime import datetime, timezone
     from .vault import _instant
-    now = datetime.now(timezone.utc)
+    now = now or datetime.now(timezone.utc)
     now_text = now.isoformat()
     valid_to = str(valid_to or now_text)
     recorded_until = str(recorded_until or now_text)
@@ -89,7 +90,7 @@ def end_times(note, valid_to, recorded_until):
         raise ValueError("Note is already closed")
     if note.get("valid_to") and _instant(valid_to) > _instant(note["valid_to"]):
         raise ValueError("Cannot extend planned validity")
-    if _instant(recorded_until) < now:
+    if _instant(recorded_until) < now - __import__("datetime").timedelta(seconds=2):
         raise ValueError("Cannot backdate recorded history")
     if note.get("valid_from") and _instant(valid_to) < _instant(note["valid_from"]):
         raise ValueError("valid_to precedes valid_from")

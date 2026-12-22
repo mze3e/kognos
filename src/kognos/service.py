@@ -103,7 +103,7 @@ class FirmBrainService:
     def _vault_playbook(self, caller: CallerContext, key: str, version: str | None = None) -> dict:
         f = self._filter(caller, approval_statuses=["approved"])
         records = self.index.filter_catalog(f, limit=2**31-1)
-        matches = [r for r in records if (r["playbook_key"] == key or (r["collection"] == "playbooks" and r["note_id"].split("/")[-1] == key)) and (version is None or str(r["version"] or "") == str(version)) and (not r["published_at"] or _instant(r["published_at"]) <= datetime.now(timezone.utc))]
+        matches = [r for r in records if r.get("playbook_key") == key and r.get("published_at") and (version is None or str(r["version"] or "") == str(version)) and _instant(r["published_at"]) <= datetime.now(timezone.utc)]
         if not matches:
             raise NotFoundError("Playbook unavailable")
         r = max(matches, key=lambda r: (_instant(r["published_at"] or "0001-01-01"), str(r["version"] or "")))
@@ -217,10 +217,9 @@ class FirmBrainService:
         if isinstance(cursor, str) and cursor.startswith("v4:"):
             try:
                 state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
-                legacy_after = tuple(state["legacy_after"]) if state.get("legacy_after") else None
-                durable_after = state["durable_after"]
+                legacy_after = tuple(state["after_key"]) if state.get("after_key") else None
+                durable_after = state.get("seen_max_id") or 0
                 pending = state.get("pending") or []
-                delivered = set(state.get("delivered") or [])
                 if not isinstance(durable_after, int) or durable_after < 0:
                     raise ValueError
             except Exception as exc:
@@ -236,33 +235,33 @@ class FirmBrainService:
                 raise ValueError("Invalid cursor") from exc
         elif cursor not in (None, ""):
             raise ValueError("Invalid cursor")
+        def sort_key(item):
+            stamp = item.get("timestamp") or item.get("occurred_at") or item.get("created_at") or ""
+            try:
+                stamp = _instant(stamp).isoformat()
+            except (ValueError, TypeError):
+                stamp = str(stamp)
+            return (stamp, str(item.get("id") or item.get("note_id") or ""), str(item.get("field") or item.get("event_type") or ""))
+
         legacy = self._legacy_signals_since(caller, limit=2**31-1)["signals"]
-        if legacy_after:
-            legacy = [item for item in legacy if (item["timestamp"], item["note_id"], item["field"]) > legacy_after]
-        durable_page = self._durable_signals_since(caller, {"after": durable_after, "pending": pending}, limit=2**31-1, instant=instant)
-        durable = [item for item in durable_page["signals"] if item["id"] not in delivered]
-        merged = sorted(
-            [*legacy, *durable],
-            key=lambda item: (
-                item.get("timestamp") or item.get("occurred_at") or item.get("created_at") or "",
-                str(item.get("note_id") or item.get("id") or ""),
-                str(item.get("field") or item.get("event_type") or ""),
-            ),
-        )
+        if as_of:
+            legacy = [item for item in legacy if _instant(item["timestamp"]) <= instant]
+        durable_page = self._durable_signals_since(caller, 0, limit=2**31-1, instant=instant)
+        merged = sorted([*legacy, *durable_page["signals"]], key=sort_key)
+        after_key = None
+        if isinstance(cursor, str) and cursor.startswith("v4:"):
+            after_key = tuple(state.get("after_key") or []) or None
+        elif legacy_after:
+            after_key = (_instant(legacy_after[0]).isoformat(), str(legacy_after[1]), str(legacy_after[2]))
+        if after_key:
+            merged = [item for item in merged if sort_key(item) > after_key or (item.get("id") or 0) > durable_after]
         page = merged[:limit]
-        next_legacy = legacy_after
-        next_durable = durable_after
-        next_delivered = set(delivered)
-        for item in page:
-            if "event_type" in item and "id" in item:
-                next_durable = max(next_durable, item["id"])
-                next_delivered.add(item["id"])
-            elif item.get("timestamp"):
-                next_legacy = (item["timestamp"], item["note_id"], item["field"])
+        next_key = list(sort_key(page[-1])) if page else (list(after_key) if after_key else None)
         pending_ids = []
         if durable_page["next_cursor"].startswith("v2:"):
             pending_ids = json.loads(base64.urlsafe_b64decode(durable_page["next_cursor"][3:].encode()).decode()).get("pending") or []
-        state = {"legacy_after": list(next_legacy) if next_legacy else None, "durable_after": next_durable, "pending": pending_ids, "delivered": sorted(next_delivered)}
+        seen_max = max([durable_after, *(item.get("id") or 0 for item in durable_page["signals"])], default=0)
+        state = {"after_key": next_key, "pending": pending_ids, "seen_max_id": seen_max}
         next_cursor = "v4:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
         return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": len(merged) > limit}
 
@@ -466,10 +465,18 @@ class FirmBrainService:
 
     def get_playbook(self, caller, key, version=None, include_draft=False, include_deprecated=False):
         self._filter(caller)
-        items = [item for (k, v), item in self._playbooks().items() if k == key and (version is None or v == version)
-                 and self._playbook_allowed(caller, item) and (item["status"] == "published" or
-                 item["status"] == "draft" and include_draft and caller.allow_drafts or
-                 item["status"] == "deprecated" and include_deprecated)]
+        items = []
+        for (k, v), item in self._playbooks().items():
+            if k != key or (version is not None and v != version) or not self._playbook_allowed(caller, item):
+                continue
+            citation = item.get("citation") or {}
+            closed = citation.get("note_id") and hasattr(self.index, "get_end_record") and self.index.get_end_record(citation["note_id"])
+            if closed and item["status"] == "published":
+                item = {**item, "status": "deprecated"}
+            if item["status"] == "published" and citation.get("note_id") and not any(row["note_id"] == citation["note_id"] for row in self.index.filter_catalog(self._filter(caller, approval_statuses=["approved"]), limit=2**31-1)):
+                continue
+            if item["status"] == "published" or item["status"] == "draft" and include_draft and caller.allow_drafts or item["status"] == "deprecated" and include_deprecated:
+                items.append(item)
         try:
             vault = self._vault_playbook(caller, key, version)
             workflow = self._playbooks().get((key, vault["version"]))
@@ -511,7 +518,7 @@ class FirmBrainService:
             raise AccessDeniedError("Note section outside caller scope")
         if any(part.startswith(".") for part in note.note_id.split("/")):
             raise ValueError("Invalid note ID")
-        if note.front_matter.playbook_key or note.front_matter.published_at:
+        if note.front_matter.playbook_key or note.front_matter.published_at or note.front_matter.collection == "playbooks":
             raise ValueError("Playbook publication requires the playbook workflow")
         if tier == "working" and not note.front_matter.extra.get("expires_at"):
             raise ValueError("Working memory requires expires_at")
@@ -581,16 +588,17 @@ class FirmBrainService:
         validate_tier("institutional", {"knowledge_lead_approval": decision.get("knowledge_lead_approval")}, caller.caller_id)
         if self.index.get_end_record(note_id) or any(e["note_id"] == note_id for e in read_end_records(root)):
             raise ValueError("Note is already closed")
-        valid_to, recorded_until = end_times(note, valid_to, recorded_until)
+        closed_at = datetime.now(timezone.utc)
+        valid_to, recorded_until = end_times(note, valid_to, recorded_until, now=closed_at)
         replacement_path = None
         replacement = None
         replacement_created = False
-        event = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until, "reason": reason, "decision_id": decision["decision_id"], "evidence_id": decision["evidence_id"], "actor": caller.caller_id, "action_at": datetime.now(timezone.utc).isoformat(), "occurred_at": datetime.now(timezone.utc).isoformat(), **{k: note[k] for k in ("collection", "zones", "classification", "approval_status")}}
+        event = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until, "reason": reason, "decision_id": decision["decision_id"], "evidence_id": decision["evidence_id"], "knowledge_lead_approval": decision.get("knowledge_lead_approval"), "actor": caller.caller_id, "action_at": closed_at.isoformat(), "occurred_at": closed_at.isoformat(), **{k: note[k] for k in ("collection", "zones", "classification", "approval_status")}}
         try:
             if supersedes_payload is not None:
                 if not isinstance(supersedes_payload, dict):
                     raise ValueError("Superseding payload must be an object")
-                allowed = {"note_id", "body", "title", "ontology_class", "owner", "source_ref"}
+                allowed = {"note_id", "body", "title", "ontology_class", "owner", "source_ref", "expires_at", "retention_date"}
                 if set(supersedes_payload) - allowed:
                     raise ValueError("Unsupported replacement field")
                 if any(not isinstance(k, str) or not re.fullmatch(r"[a-z_]+", k) for k in supersedes_payload):
@@ -601,7 +609,7 @@ class FirmBrainService:
                 replacement_path = (root / (new_id + ".md")).resolve()
                 if not replacement_path.is_relative_to(root) or not replacement_path.parent.is_dir() or self.index.get_note(new_id):
                     raise ValueError("Invalid or existing replacement")
-                fields = {key: note[key] for key in ("title", "ontology_class", "collection", "classification", "owner", "source_ref", "approval_status", "retention_date") if note.get(key) is not None}
+                fields = {key: getattr(original.front_matter, key) for key in ("title", "ontology_class", "collection", "classification", "owner", "source_ref", "approval_status", "retention_date") if getattr(original.front_matter, key) is not None}
                 fields.update(zones=note["zones"], valid_from=valid_to, recorded_at=recorded_until, supersedes=note_id)
                 if original.front_matter.extra.get("expires_at"):
                     fields["expires_at"] = original.front_matter.extra["expires_at"]
@@ -622,8 +630,10 @@ class FirmBrainService:
                     raise AccessDeniedError("Replacement introduced playbook publication")
                 if original.front_matter.extra.get("expires_at") and fm.extra.get("expires_at") != original.front_matter.extra.get("expires_at"):
                     raise AccessDeniedError("Replacement dropped expiry")
-                if original.front_matter.retention_date and fm.retention_date != original.front_matter.retention_date:
+                if original.front_matter.retention_date and (not fm.retention_date or _instant(fm.retention_date) != _instant(original.front_matter.retention_date)):
                     raise AccessDeniedError("Replacement dropped retention")
+                if fm.collection == "playbooks" or fm.playbook_key:
+                    raise AccessDeniedError("Replacement cannot publish a playbook")
                 original_classes = {x.anchor: x.classification for x in original.sections}
                 replacement_classes = {x.anchor: x.classification for x in replacement.sections}
                 if any(anchor not in replacement_classes or not classification_at_most(level, replacement_classes[anchor]) for anchor, level in original_classes.items() if level != original.front_matter.classification):
@@ -657,30 +667,19 @@ class FirmBrainService:
         if row["submitted_by"] != caller.caller_id:
             raise AccessDeniedError("Proposal does not match note")
         bound = False
-        if "content_hash" in payload:
-            bound = True
-            if payload.get("content_hash") != note.content_hash:
-                raise AccessDeniedError("Proposal does not match note")
-        if "note_id" in payload:
-            bound = True
-            if payload.get("note_id") != note.note_id:
-                raise AccessDeniedError("Proposal does not match note")
-        if "body" in payload:
-            bound = True
-            if payload.get("body") != note.body:
-                raise AccessDeniedError("Proposal does not match note")
-        if "text" in payload:
-            bound = True
-            if payload.get("text") != note.body and payload.get("text") != note.body.strip():
-                raise AccessDeniedError("Proposal does not match note")
-        if not bound:
+        if payload.get("note_id") != note.note_id or payload.get("content_hash") != note.content_hash:
             raise AccessDeniedError("Proposal is not bound to a note")
+        if "text" in payload and payload.get("text") not in (note.body, note.body.strip()):
+            raise AccessDeniedError("Proposal does not match note")
+        if "body" in payload and payload.get("body") != note.body:
+            raise AccessDeniedError("Proposal does not match note")
         for key in ("collection", "zones", "classification", "approval_status"):
             if key in payload and payload.get(key) != getattr(note.front_matter, key):
                 raise AccessDeniedError("Proposal scope does not match note")
         if payload.get("_applied"):
             raise AccessDeniedError("Proposal already applied")
         result = self.apply_writeback(caller, row["kind"], note)
+        self.index.mark_proposal_applied(proposal_id)
         self.index.record_proposal(str(uuid.uuid4()), row["kind"], {**payload, "_applied": True, "_proposal_id": proposal_id, "_applied_note_id": note.note_id, "_applied_content_hash": note.content_hash}, caller.caller_id)
         return {**result, "proposalId": proposal_id}
 

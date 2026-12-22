@@ -47,10 +47,11 @@ class PostgresAgeIndexBackend:
             except Exception:
                 pass
         self._execute('SET search_path = public, ag_catalog')
-        try:
-            self.conn.commit()
-        except Exception:
-            pass
+        if self._owned:
+            try:
+                self.conn.commit()
+            except Exception:
+                pass
 
     def _execute(self, sql, params=()):
         return self.conn.execute(sql, params)
@@ -67,6 +68,7 @@ class PostgresAgeIndexBackend:
 
     def ensure_schema(self):
         self._prepare_session()
+        self._adopt_step4_tables()
         for sql in (
             "CREATE EXTENSION IF NOT EXISTS vector",
             "CREATE EXTENSION IF NOT EXISTS age",
@@ -82,6 +84,29 @@ class PostgresAgeIndexBackend:
             self._execute(sql)
         self._execute("SELECT ag_catalog.create_graph(%s) WHERE NOT EXISTS (SELECT 1 FROM ag_catalog.ag_graph WHERE name = %s)", (self.graph_name, self.graph_name))
         self._commit()
+
+    def _adopt_step4_tables(self):
+        tables = ("kognos_notes", "kognos_sections", "kognos_edges", "kognos_vectors", "kognos_signals", "kognos_proposals", "kognos_end_records", "kognos_meta")
+        try:
+            self._execute("SELECT to_regclass(%s)", ("public.kognos_notes",)).fetchone()
+        except Exception:
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            self._prepare_session()
+            return
+        for table in tables:
+            public = self._execute("SELECT to_regclass(%s)", (f"public.{table}",)).fetchone()[0]
+            legacy = self._execute("SELECT to_regclass(%s)", (f"ag_catalog.{table}",)).fetchone()[0]
+            if legacy and not public:
+                self._execute(f"ALTER TABLE ag_catalog.{table} SET SCHEMA public")
+            elif legacy and public:
+                public_count = self._execute(f"SELECT count(*) FROM public.{table}").fetchone()[0]
+                legacy_count = self._execute(f"SELECT count(*) FROM ag_catalog.{table}").fetchone()[0]
+                if public_count == 0 and legacy_count:
+                    self._execute(f"DROP TABLE public.{table}")
+                    self._execute(f"ALTER TABLE ag_catalog.{table} SET SCHEMA public")
 
     @staticmethod
     def _vector(vector, dimensions=None):
@@ -199,8 +224,11 @@ class PostgresAgeIndexBackend:
             from ..vault import parse_front_matter
             extra = parse_front_matter(d['raw_text'])[0]
             expiry = extra.get('expires_at')
-            if extra.get('run_id') and not expiry: continue
-            if expiry and _instant(expiry) <= now: continue
+            try:
+                if extra.get('run_id') and not expiry and not extra.get('source_ref'): continue
+                if expiry and _instant(expiry) <= now: continue
+            except (ValueError, TypeError):
+                continue
             if any((d[start] and _instant(d[start]) > point) or (d[end] and point >= _instant(d[end])) for start,end,point in [('valid_from','valid_to',_instant(f.as_of_valid) if f.as_of_valid else now),('recorded_at','recorded_until',_instant(f.as_of_recorded) if f.as_of_recorded else now)]): continue
             result.append(d)
             if len(result) >= limit: break
@@ -284,8 +312,13 @@ class PostgresAgeIndexBackend:
     def _rebuild_from_vault(self, vault_path):
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
-        records = self._validated_ledger(root)
-        notes = [load_note(path,root) for path in vault_paths(root)]
+        records = self._validated_ledger(root, accept_vault=True)
+        notes = []
+        for path in vault_paths(root):
+            try:
+                notes.append(load_note(path, root))
+            except Exception:
+                continue
         for table in ('kognos_vectors','kognos_edges','kognos_sections','kognos_notes','kognos_meta','kognos_end_records'):
             self._execute(f'DELETE FROM {table} WHERE graph_name = %s', (self.graph_name,))
         self._cypher('MATCH (n:Note) DETACH DELETE n RETURN count(*)')
@@ -349,13 +382,14 @@ class PostgresAgeIndexBackend:
             raise
         return dict(proposal_id=proposal_id, kind=kind, payload=payload, submitted_by=submitted_by, status=status, created_at=created_at)
 
-    def _validated_ledger(self, root):
+    def _validated_ledger(self, root, *, accept_vault=False):
         try:
             records = read_end_records(root)
-            for event in records:
-                existing = self.get_end_record(event['note_id'])
-                if existing and existing != event:
-                    raise ValueError('Conflicting end records')
+            if not accept_vault:
+                for event in records:
+                    existing = self.get_end_record(event['note_id'])
+                    if existing and existing != event:
+                        raise ValueError('Conflicting end records')
         except Exception as exc:
             self._ledger_error = str(exc)
             try:
@@ -377,6 +411,14 @@ class PostgresAgeIndexBackend:
     def get_vault_root(self):
         row = self._execute("SELECT value FROM kognos_meta WHERE graph_name=%s AND key=%s", (self.graph_name, 'vault_root')).fetchone()
         return row[0] if row else None
+
+    def mark_proposal_applied(self, proposal_id):
+        row = self.get_proposal(proposal_id)
+        if not row:
+            raise ValueError('Proposal unavailable')
+        payload = {**row['payload'], '_applied': True}
+        self._execute("UPDATE kognos_proposals SET payload=%s WHERE graph_name=%s AND proposal_id=%s", (json.dumps(payload), self.graph_name, proposal_id))
+        self._commit()
 
     def get_proposal(self, proposal_id):
         row = self._execute("SELECT kind,payload,submitted_by FROM kognos_proposals WHERE graph_name=%s AND proposal_id=%s", (self.graph_name, proposal_id)).fetchone()
@@ -419,17 +461,23 @@ class PostgresAgeIndexBackend:
     def sync_vault(self, vault_root):
         root = Path(vault_root).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
-        records = self._validated_ledger(root)
+        try:
+            records = self._validated_ledger(root)
+            ledger_conflict = False
+        except ValueError:
+            records = []
+            ledger_conflict = True
         start = time.perf_counter()
         try:
             meta = dict(self._execute("SELECT key,value FROM kognos_meta WHERE graph_name = %s", (self.graph_name,)).fetchall())
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
-            known = {row[0] for row in self._execute("SELECT note_id FROM kognos_end_records WHERE graph_name=%s", (self.graph_name,)).fetchall()}
-            self.sync_end_records(records)
-            for event in records:
-                if event['note_id'] not in known:
-                    self._emit_closure_signal(event)
+            if not ledger_conflict:
+                known = {row[0] for row in self._execute("SELECT note_id FROM kognos_end_records WHERE graph_name=%s", (self.graph_name,)).fetchall()}
+                self.sync_end_records(records)
+                for event in records:
+                    if event['note_id'] not in known:
+                        self._emit_closure_signal(event)
             existing = {r[0]: r[1] for r in self._execute("SELECT note_id,content_hash FROM kognos_notes WHERE graph_name = %s", (self.graph_name,)).fetchall()}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
             summary = dict(added=0, updated=0, removed=0, unchanged=0, failed=[])
@@ -437,7 +485,12 @@ class PostgresAgeIndexBackend:
                 self._remove_note(note_id)
                 summary['removed'] += 1
             for note_id, path in paths.items():
-                note = load_note(path, root)
+                try:
+                    note = load_note(path, root)
+                except Exception as exc:
+                    self._remove_note(note_id)
+                    summary['failed'].append({'path': path.relative_to(root).as_posix(), 'error': str(exc)})
+                    continue
                 if existing.get(note_id) == note.content_hash:
                     summary['unchanged'] += 1
                 else:
@@ -447,6 +500,8 @@ class PostgresAgeIndexBackend:
             for key, value in [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
                 self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name,key,value))
             self._commit()
+            if ledger_conflict:
+                raise ValueError('Invalid closure ledger')
             return summary
         except Exception:
             self.conn.rollback()

@@ -16,7 +16,7 @@ from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
 from .vault import _instant, load_note, vault_paths, extract_links, read_end_records
 
-PARSER_VERSION = "4"
+PARSER_VERSION = "5"
 
 
 def check_fts5_available() -> bool:
@@ -150,6 +150,14 @@ class SqliteIndex:
         row = self.conn.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
         return row[0] if row else None
 
+    def mark_proposal_applied(self, proposal_id):
+        row = self.get_proposal(proposal_id)
+        if not row:
+            raise ValueError("Proposal unavailable")
+        payload = {**row["payload"], "_applied": True}
+        with self.conn:
+            self.conn.execute("UPDATE proposals SET payload=? WHERE proposal_id=?", (json.dumps(payload), proposal_id))
+
     def get_proposal(self, proposal_id):
         row = self.conn.execute("SELECT * FROM proposals WHERE proposal_id=?", (proposal_id,)).fetchone()
         if not row: return None
@@ -165,9 +173,11 @@ class SqliteIndex:
     def _emit_closure_signal(self, event):
         if self._closure_signal_exists(event["note_id"]):
             return
-        envelope = {k: event.get(k) for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}
+        note = self.get_note(event["note_id"]) or {}
+        envelope = {k: event.get(k) or note.get(k) for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}
         if not envelope.get("occurred_at"):
             envelope["occurred_at"] = event.get("recorded_until")
+        envelope.setdefault("approval_status", "approved")
         self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if event.get("superseding_note_id") else "ended", json.dumps({"_kognos_signal": envelope, "data": event})))
 
     def sync_end_records(self, records):
@@ -274,13 +284,14 @@ class SqliteIndex:
         if not row or not self.embedding_provider or row[0] != self._embedding_signature():
             raise ValueError("Stored vectors require the matching embedding provider and dimensions")
 
-    def _validated_ledger(self, root):
+    def _validated_ledger(self, root, *, accept_vault=False):
         try:
             records = read_end_records(root)
-            for event in records:
-                existing = self.get_end_record(event["note_id"])
-                if existing and existing != event:
-                    raise ValueError("Conflicting end records")
+            if not accept_vault:
+                for event in records:
+                    existing = self.get_end_record(event["note_id"])
+                    if existing and existing != event:
+                        raise ValueError("Conflicting end records")
         except Exception as exc:
             with self.conn:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('ledger_error',?)", (str(exc),))
@@ -295,7 +306,7 @@ class SqliteIndex:
         root = Path(vault_root).resolve()
         if not root.is_dir():
             raise ValueError("Vault root must be an existing directory")
-        self._validated_ledger(root)
+        self._validated_ledger(root, accept_vault=True)
         with self.conn:
             for table in ("notes", "note_zones", "sections", "notes_fts", "fts_rows", "edges", "vectors", "file_metadata", "end_records"):
                 self.conn.execute(f"DELETE FROM {table}")
@@ -317,7 +328,10 @@ class SqliteIndex:
         previous_root = self.conn.execute("SELECT value FROM metadata WHERE key='vault_root'").fetchone()
         if previous_root and previous_root[0] != str(root):
             raise ValueError("Index belongs to a different vault; rebuild it first")
-        end_records = self._validated_ledger(root)
+        try:
+            end_records = self._validated_ledger(root)
+        except ValueError:
+            end_records = None
         start = time.perf_counter()
         model_row = self.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
         if model_row and not self.embedding_provider and self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
@@ -332,17 +346,19 @@ class SqliteIndex:
         existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
         summary = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0, "failed": []}
         with self.conn:
-            ledger_ids = {event["note_id"] for event in end_records}
-            for row in self.conn.execute("SELECT note_id FROM end_records").fetchall():
-                if row[0] not in ledger_ids:
-                    self.conn.execute("DELETE FROM end_records WHERE note_id=?", (row[0],))
-            for event in end_records:
-                existing_end = self.get_end_record(event["note_id"])
-                if existing_end and existing_end != event:
-                    raise ValueError("Conflicting end records")
-                if not existing_end:
-                    self.conn.execute("INSERT INTO end_records VALUES (?,?,?,?)", (event["note_id"], event["valid_to"], event["recorded_until"], json.dumps(event)))
-                    self._emit_closure_signal(event)
+            ledger_conflict = end_records is None
+            if not ledger_conflict:
+                ledger_ids = {event["note_id"] for event in end_records}
+                for row in self.conn.execute("SELECT note_id FROM end_records").fetchall():
+                    if row[0] not in ledger_ids:
+                        self.conn.execute("DELETE FROM end_records WHERE note_id=?", (row[0],))
+                for event in end_records:
+                    existing_end = self.get_end_record(event["note_id"])
+                    if existing_end and existing_end != event:
+                        raise ValueError("Conflicting end records")
+                    if not existing_end:
+                        self.conn.execute("INSERT INTO end_records VALUES (?,?,?,?)", (event["note_id"], event["valid_to"], event["recorded_until"], json.dumps(event)))
+                        self._emit_closure_signal(event)
 
             for note_id in sorted(existing.keys() - paths.keys()):
                 self._remove(note_id)
@@ -389,6 +405,8 @@ class SqliteIndex:
                 self.conn.execute("DELETE FROM metadata WHERE key='embedding_model'")
             for key, value in (("vault_root", str(root)), ("parser_version", PARSER_VERSION), ("last_indexed_at", datetime.now(timezone.utc).isoformat()), ("last_sync_summary", json.dumps(summary))):
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))
+        if ledger_conflict:
+            raise ValueError("Invalid closure ledger")
         return summary
 
     incremental_index = sync_vault
@@ -410,8 +428,11 @@ class SqliteIndex:
             from .vault import parse_front_matter
             extra = parse_front_matter(d["raw_text"])[0]
             expiry = extra.get("expires_at")
-            if extra.get("run_id") and not expiry: continue
-            if expiry and _instant(expiry) <= now: continue
+            try:
+                if extra.get("run_id") and not expiry and not extra.get("source_ref"): continue
+                if expiry and _instant(expiry) <= now: continue
+            except (ValueError, TypeError):
+                continue
             active = True
             closure = self.get_end_record(d["note_id"])
             recorded_point = _instant(f.as_of_recorded) if f.as_of_recorded else now

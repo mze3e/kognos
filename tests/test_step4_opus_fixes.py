@@ -126,7 +126,7 @@ def test_postgres_service_all_tools_and_storage(setup):
 
     vault, _, caller = setup
     (vault / 'signal.md').write_text('---\nontology_class: Signal\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01\n---\nhello\n')
-    (vault / 'play.md').write_text('---\nplaybook_key: sample\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
+    (vault / 'play.md').write_text('---\nplaybook_key: sample\npublished_at: 2020-01-01\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
     index = PostgresAgeIndexBackend(connection=FakePostgresConnection())
     index.ensure_schema()
     for path in vault_paths(vault): index.index_note(load_note(path, vault))
@@ -195,7 +195,7 @@ def test_neo4j_service_all_tools_and_nulls(setup):
 
     vault, _, caller = setup
     (vault / 'signal.md').write_text('---\nontology_class: Signal\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01\n---\nhello\n')
-    (vault / 'play.md').write_text('---\nplaybook_key: sample\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
+    (vault / 'play.md').write_text('---\nplaybook_key: sample\npublished_at: 2020-01-01\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
     index = Neo4jIndexBackend(driver=FakeNeo4jDriver())
     index.ensure_schema()
     for path in vault_paths(vault): index.index_note(load_note(path, vault))
