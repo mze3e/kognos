@@ -10,13 +10,13 @@ import sqlite3
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
 from .vault import _instant, load_note, vault_paths, extract_links
 
-PARSER_VERSION = "3"
+PARSER_VERSION = "4"
 
 
 def check_fts5_available() -> bool:
@@ -30,15 +30,21 @@ def check_fts5_available() -> bool:
 
 class IndexBackend(Protocol):
     embedding_provider: EmbeddingProvider | None
-    conn: sqlite3.Connection
-    db_path: str
+    remote_max_classification: str | None
+    def get_note(self, note_id: str) -> dict[str, Any] | None: ...
+    def get_sections(self, note_id: str, anchor: str | None = None) -> list[dict[str, Any]]: ...
+    def list_signal_notes(self) -> list[dict[str, Any]]: ...
+    def list_signals(self, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]: ...
+    def record_signal(self, event_type: str, payload: dict[str, Any]) -> int: ...
+    def record_proposal(self, proposal_id: str, kind: str, payload: dict[str, Any], submitted_by: str, status: str = "pending") -> dict[str, Any]: ...
+    def stats(self) -> dict[str, Any]: ...
     def validate_embedding_provider(self) -> None: ...
     def index_note(self, note: VaultNote, embedding: Sequence[float] | None = None) -> None: ...
     def remove_note(self, note_id: str) -> bool: ...
     def search_text(self, query: str, *, limit: int = 10, filters: CatalogFilter | None = None) -> list[SearchHit]: ...
     def search_vector(self, query_vector: Sequence[float], *, limit: int = 10, filters: CatalogFilter | None = None) -> list[SearchHit]: ...
     def filter_catalog(self, filters: CatalogFilter | None = None, *, limit: int = 100) -> list[dict]: ...
-    def neighbours(self, note_id: str, *, max_hops: int = 2, relation: str | None = None, direction: str = "out", filters: CatalogFilter | None = None) -> list[NeighbourHit]: ...
+    def neighbours(self, note_id: str, *, max_hops: int = 2, depth: int | None = None, relation: str | None = None, link_types: Sequence[str] | None = None, direction: str = "out", filters: CatalogFilter | None = None) -> list[NeighbourHit]: ...
     def rebuild_from_vault(self, vault_root: Path | str) -> int: ...
     def sync_vault(self, vault_root: Path | str) -> dict: ...
 
@@ -68,6 +74,7 @@ class SqliteIndex:
         CREATE INDEX IF NOT EXISTS vectors_note ON vectors(note_id);
         CREATE TABLE IF NOT EXISTS fts_rows (note_id TEXT, fts_rowid INTEGER);
         CREATE INDEX IF NOT EXISTS fts_rows_note ON fts_rows(note_id);
+        CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS proposals (proposal_id TEXT PRIMARY KEY, caller_id TEXT, kind TEXT, payload TEXT, created_at TEXT);
         """)
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(edges)")}
@@ -76,9 +83,55 @@ class SqliteIndex:
             # Old edges have no trustworthy section classification.
             self.conn.execute("DELETE FROM edges")
             self.conn.execute("DELETE FROM metadata WHERE key='parser_version'")
+        if "anchor" not in columns:
+            self.conn.execute("ALTER TABLE edges ADD COLUMN anchor TEXT")
+            self.conn.execute("DELETE FROM edges")
+            self.conn.execute("DELETE FROM metadata WHERE key='parser_version'")
         if not self.conn.execute("SELECT 1 FROM fts_rows LIMIT 1").fetchone():
             self.conn.execute("INSERT INTO fts_rows SELECT note_id, rowid FROM notes_fts")
         self.conn.commit()
+
+    def get_note(self, note_id: str) -> dict[str, Any] | None:
+        row = self.conn.execute("SELECT * FROM notes WHERE note_id=?", (note_id,)).fetchone()
+        if row is None:
+            return None
+        result = dict(row)
+        result["zones"] = [r[0] for r in self.conn.execute("SELECT zone FROM note_zones WHERE note_id=?", (note_id,))]
+        return result
+
+    def get_sections(self, note_id: str, anchor: str | None = None) -> list[dict[str, Any]]:
+        return [dict(row) for row in self.conn.execute("SELECT * FROM sections WHERE note_id=? AND (? IS NULL OR anchor=?) ORDER BY rowid", (note_id, anchor, anchor))]
+
+    def list_signal_notes(self) -> list[dict[str, Any]]:
+        return [self.get_note(row[0]) for row in self.conn.execute("SELECT note_id FROM notes")]
+
+    def list_signals(self, after_id: int = 0, limit: int = 50) -> list[dict[str, Any]]:
+        rows = self.conn.execute("SELECT * FROM signals WHERE id>? ORDER BY id LIMIT ?", (after_id, limit))
+        return [{**dict(row), "payload": json.loads(row["payload"])} for row in rows]
+
+    def record_signal(self, event_type: str, payload: dict[str, Any]) -> int:
+        with self.conn:
+            return self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", (event_type, json.dumps(payload))).lastrowid
+
+    def record_proposal(self, proposal_id: str, kind: str, payload: dict[str, Any], submitted_by: str, status: str = "pending") -> dict[str, Any]:
+        if status != "pending":
+            raise ValueError("The proposals table only supports pending proposals")
+        created_at = datetime.now(timezone.utc).isoformat()
+        with self.conn:
+            self.conn.execute("INSERT INTO proposals VALUES (?,?,?,?,?)", (proposal_id, submitted_by, kind, json.dumps(payload), created_at))
+        return {"proposal_id": proposal_id, "kind": kind, "payload": payload, "submitted_by": submitted_by, "status": status, "created_at": created_at}
+
+    def stats(self) -> dict[str, Any]:
+        metadata = dict(self.conn.execute("SELECT key,value FROM metadata"))
+        summary = json.loads(metadata["last_sync_summary"]) if metadata.get("last_sync_summary") else None
+        try:
+            self.validate_embedding_provider()
+            vector_ok = True
+        except ValueError:
+            vector_ok = False
+        fts = check_fts5_available()
+        counts = {f"{name[:-1]}_count": self.conn.execute(f"SELECT count(*) FROM {name}").fetchone()[0] for name in ("notes", "sections", "edges", "vectors")}
+        return {"status": "ok" if fts and vector_ok and not (summary and summary.get("failed")) else "degraded", "fts5_available": fts, "sqlite_version": sqlite3.sqlite_version, **counts, "last_indexed_at": metadata.get("last_indexed_at"), "backend": "sqlite", "backend_name": "sqlite", "last_sync_summary": {k: (len(v) if isinstance(v, list) else v) for k, v in summary.items()} if summary else None}
 
     def close(self) -> None:
         self.conn.close()
@@ -93,7 +146,10 @@ class SqliteIndex:
 
     def remove_note(self, note_id: str) -> bool:
         with self.conn:
-            return self._remove(note_id)
+            removed = self._remove(note_id)
+            if not self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
+                self.conn.execute("DELETE FROM metadata WHERE key='embedding_model'")
+            return removed
 
     def _index(self, note: VaultNote, embedding: Sequence[float] | None = None) -> None:
         self._remove(note.note_id)
@@ -122,10 +178,10 @@ class SqliteIndex:
                 vector = self._validate_vector(section_embedding, self.embedding_provider.dimensions if self.embedding_provider else None)
                 self.conn.execute("INSERT INTO vectors VALUES (?,?,?,?)", (note.note_id, section.anchor, json.dumps(vector), math.sqrt(sum(x*x for x in vector))))
             links = extract_links(section.body, note.note_id)
-            self.conn.executemany("INSERT INTO edges (source_id,target_id,relation,classification) VALUES (?,?,?,?)", [(link.source_id, link.target, link.relation, section.classification) for link in links])
+            self.conn.executemany("INSERT INTO edges (source_id,target_id,relation,classification,anchor) VALUES (?,?,?,?,?)", [(link.source_id, link.target, link.relation, section.classification, section.anchor) for link in links])
         if f.supersedes:
             link = extract_links("", note.note_id, f.supersedes)[0]
-            self.conn.execute("INSERT INTO edges (source_id,target_id,relation,classification) VALUES (?,?,?,?)", (link.source_id, link.target, link.relation, f.classification))
+            self.conn.execute("INSERT INTO edges (source_id,target_id,relation,classification,anchor) VALUES (?,?,?,?,?)", (link.source_id, link.target, link.relation, f.classification, "__preamble__"))
         self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('last_indexed_at',?)", (now,))
 
     def index_note(self, note: VaultNote, embedding: Sequence[float] | None = None) -> None:
@@ -133,8 +189,10 @@ class SqliteIndex:
             self.validate_embedding_provider()
         with self.conn:
             self._index(note, embedding)
-            if self.embedding_provider:
+            if self.embedding_provider and self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))
+            elif not self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone() or embedding is not None:
+                self.conn.execute("DELETE FROM metadata WHERE key='embedding_model'")
 
     @staticmethod
     def _validate_vector(vector, dimensions=None):
@@ -234,6 +292,8 @@ class SqliteIndex:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))
                 if isinstance(self.embedding_provider, HashEmbeddingProvider):
                     self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('hash_dimensions',?)", (str(self.embedding_provider.dimensions),))
+            if not self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
+                self.conn.execute("DELETE FROM metadata WHERE key='embedding_model'")
             for key, value in (("vault_root", str(root)), ("parser_version", PARSER_VERSION), ("last_indexed_at", datetime.now(timezone.utc).isoformat()), ("last_sync_summary", json.dumps(summary))):
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))
         return summary
@@ -312,34 +372,63 @@ class SqliteIndex:
             if not row["norm"]: continue
             n, s = pair
             score = sum(a*b for a, b in zip(vector, v)) / (norm * row["norm"])
-            if score > max(0.0, min_score):
+            if score > 0.0 and score >= min_score:
                 hits.append(SearchHit(n["note_id"], n["path"], s["anchor"], n["title"], s["classification"], n["content_hash"], s["body"], score))
         return sorted(hits, key=lambda h: (-h.score, h.note_id, h.anchor))[:limit]
 
-    def neighbours(self, note_id: str, *, max_hops: int = 2, relation: str | None = None, direction: str = "out", filters: CatalogFilter | None = None) -> list[NeighbourHit]:
-        if max_hops < 1 or direction not in ("out", "in", "both"):
+    def neighbours(self, note_id: str, *, max_hops: int = 2, depth: int | None = None, max_depth: int = 5, relation: str | None = None, link_types: Sequence[str] | None = None, edge_types: Sequence[str] | None = None, direction: str = "out", filters: CatalogFilter | None = None) -> list[NeighbourHit]:
+        from collections import deque
+        hops = max_hops if depth is None else depth
+        if not isinstance(hops, int) or isinstance(hops, bool) or not isinstance(max_depth, int) or max_depth < 1 or max_depth > 5 or hops < 1 or hops > max_depth or direction not in ("out", "in", "both"):
             raise ValueError("Invalid traversal parameters")
-        f = filters or CatalogFilter()
-        snapshot = getattr(f, "_catalog_snapshot", None)
-        visible = set(snapshot) if snapshot is not None else ({r["note_id"] for r in self.filter_catalog(f, limit=2**31-1)} if filters else None)
-        permitted = [r for r in self.conn.execute("SELECT * FROM edges") if r["classification"] and classification_at_most(r["classification"], f.max_classification) and (visible is None or (r["source_id"] in visible and r["target_id"] in visible))]
-        try:
-            self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS visible_edges (source_id TEXT, target_id TEXT, relation TEXT)")
-            self.conn.execute("DELETE FROM visible_edges")
-            self.conn.executemany("INSERT INTO visible_edges VALUES (?,?,?)", [(r["source_id"], r["target_id"], r["relation"]) for r in permitted])
-            arcs = []
-            if direction in ("out", "both"): arcs.append("SELECT source_id AS src, target_id AS dst, relation FROM visible_edges")
-            if direction in ("in", "both"): arcs.append("SELECT target_id AS src, source_id AS dst, relation FROM visible_edges")
-            sql = f"""WITH RECURSIVE arcs AS ({' UNION '.join(arcs)}), walk(node, source, rel, hops, path) AS (
-              SELECT dst, src, relation, 1, json_array(?, dst) FROM arcs WHERE src=? AND (? IS NULL OR relation=?) AND dst!=?
-              UNION ALL
-              SELECT a.dst, a.src, a.relation, w.hops+1, json_insert(w.path, '$[#]', a.dst) FROM walk w JOIN arcs a ON a.src=w.node
-              WHERE w.hops < ? AND (? IS NULL OR a.relation=?) AND NOT EXISTS (SELECT 1 FROM json_each(w.path) WHERE value=a.dst)
-            ) SELECT node, source, rel, MIN(hops) FROM walk GROUP BY node, source, rel ORDER BY MIN(hops), node"""
-            rows = self.conn.execute(sql, (note_id, note_id, relation, relation, note_id, max_hops, relation, relation))
-            result = [NeighbourHit(*row) for row in rows]
-            self.conn.commit()
-        except Exception:
-            self.conn.rollback()
-            raise
+        f = filters if filters is not None else CatalogFilter(max_classification="public")
+        records = getattr(f, "_catalog_snapshot", None)
+        if records is None:
+            records = {r["note_id"]: r for r in self.filter_catalog(f, limit=2**31-1)}
+        if note_id not in records:
+            return []
+        allowed = {link_types} if isinstance(link_types, str) else set(link_types) if link_types is not None else None
+        if edge_types is not None:
+            allowed = set(edge_types) if allowed is None else allowed.intersection(edge_types)
+        if relation is not None:
+            allowed = {relation} if allowed is None else allowed.intersection({relation})
+        arcs = {}
+        for row in self.conn.execute("SELECT * FROM edges ORDER BY source_id, target_id, relation, anchor"):
+            e = dict(row)
+            if allowed is not None and e["relation"] not in allowed:
+                continue
+            if (not e["classification"] or not classification_at_most(e["classification"], f.max_classification) or e["source_id"] not in records or e["target_id"] not in records):
+                continue
+            if direction in ("out", "both"):
+                arcs.setdefault(e["source_id"], []).append((e["target_id"], e))
+            if direction in ("in", "both"):
+                arcs.setdefault(e["target_id"], []).append((e["source_id"], e))
+        queue = deque([(note_id, [note_id], [])])
+        seen = {note_id}
+        result = []
+        while queue:
+            node, path, edges = queue.popleft()
+            if len(edges) >= hops:
+                continue
+            for target, edge in sorted(arcs.get(node, []), key=lambda item: (item[0], item[1]["relation"], item[1]["anchor"] or "")):
+                if target in path:
+                    continue
+                first_visit = target not in seen
+                seen.add(target)
+                new_path = path + [target]
+                new_edges = edges + [{"source_id": edge["source_id"], "target_id": edge["target_id"], "relation": edge["relation"], "anchor": edge["anchor"], "classification": edge["classification"]}]
+                citations = []
+                for item in new_edges:
+                    source = records.get(item["source_id"])
+                    if source:
+                        citation = {key: source.get(key) for key in ("note_id", "path", "title", "content_hash", "source_ref", "approval_status", "valid_from", "valid_to", "recorded_at", "recorded_until")}
+                        front_matter = item["relation"] == "supersedes" and item["anchor"] == "__preamble__"
+                        citation.update(section_anchor=None if front_matter else item["anchor"], source_kind="front_matter" if front_matter else "section", classification=item["classification"])
+                        citations.append(citation)
+                result.append(NeighbourHit(target, node, edge["relation"], len(new_edges), new_path, new_edges, citations))
+                if first_visit:
+                    queue.append((target, new_path, new_edges))
         return result
+
+
+SqliteIndexBackend = SqliteIndex

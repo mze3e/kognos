@@ -31,14 +31,16 @@ class ReviewQueue:
 
     def enqueue(self, payload: dict, report: ValidationReport, *, collection: str, zones: list[str], classification: str, submitted_by: str | None = None) -> str:
         classification_rank(classification)
+        if not isinstance(submitted_by, str) or not submitted_by.strip():
+            raise ValueError("A submitter is required")
         if not isinstance(report, ValidationReport) or report.conforms != (not report.violations):
             raise ValueError("A consistent validation report is required")
         if not collection or not zones or not all(isinstance(z, str) and z for z in zones):
             raise ValueError("Review items require collection and zones")
         if all(k in payload for k in ("note_id", "content_hash", "pack")):
-            for row in self.conn.execute("SELECT id, payload FROM review_items WHERE status='in_review'"):
+            for row in self.conn.execute("SELECT id, payload, report FROM review_items WHERE status='in_review'"):
                 previous = json.loads(row["payload"])
-                if all(previous.get(k) == payload[k] for k in ("note_id", "content_hash", "pack")):
+                if previous == payload and json.loads(row["report"]) == asdict(report):
                     return row["id"]
         item_id = str(uuid4())
         with self.conn:

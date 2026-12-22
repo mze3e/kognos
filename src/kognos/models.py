@@ -132,6 +132,9 @@ class NeighbourHit:
     source_id: str
     relation: str
     hops: int
+    path: list[str] = field(default_factory=list)
+    edges: list[dict[str, Any]] = field(default_factory=list)
+    citations: list[dict[str, Any]] = field(default_factory=list)
 
 
 @dataclass

@@ -95,7 +95,7 @@ def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
     overrides = {s.anchor: s.classification for s in fm.sections}
     if len(overrides) != len(fm.sections):
         raise ValueError("Duplicate section override")
-    result, used, stack = [], set(), []
+    result, used, stack = [], {"__preamble__"}, []
     heading, level, anchor, content = "", 0, "__preamble__", []
     effective = fm.classification
     fence = None

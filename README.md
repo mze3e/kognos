@@ -45,6 +45,8 @@ Python 3.12 or later and SQLite with FTS5 are required. For a local checkout use
 
 Context packs combine FTS5 and cosine retrieval using reciprocal rank fusion. Citations include vault-relative paths, section anchors, snippets, and score breakdowns. Vector search excludes zero and negative similarity and supports `min_score` on the index API. Indexes track parser versions and reindex when they change.
 
+Graph retrieval supports one to five hops, outgoing, incoming, or both directions, and optional link-type filters. Context packs include paths and edge provenance citations. Caller-scoped traversal checks every node and edge against the caller's scope, classification, approval, and valid and recorded times; an inaccessible intermediate node blocks the path.
+
 The core has no dependencies. Install `kognos[openai]` or `kognos[local-embeddings]` for optional providers. External providers are treated as remote unless explicitly marked local. Configure `SqliteIndex(..., remote_max_classification="internal")` to permit eligible text to leave the vault; the default sends no text. Draft and withdrawn content is never sent to remote providers; other sections must be within the configured classification ceiling.
 
 ## Ontologies and staged ingestion
@@ -74,3 +76,9 @@ kognos validate ./vault/client.md --vault ./vault
 kognos ingest ./vault/client.md --vault ./vault --db ./kognos.sqlite3 --mode deep --extraction ./candidates.json
 kognos review --db ./kognos.sqlite3 --caller reviewer --collection policies --zone advisory --ceiling confidential
 ```
+
+## Optional graph adapters
+
+Install `kognos[postgres]` for the PostgreSQL adapter, which requires PostgreSQL with the pgvector and Apache AGE extensions. Construct `PostgresAgeIndexBackend` with a DSN or connection and call `ensure_schema()` before indexing.
+
+Install `kognos[neo4j]` for the Neo4j adapter and construct `Neo4jIndexBackend` with a URI and authentication or an existing driver. Both adapters support indexing, scoped retrieval, vector search, and graph traversal. The `create_index_backend` factory can construct either adapter.

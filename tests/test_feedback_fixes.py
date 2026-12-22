@@ -95,7 +95,7 @@ def test_remote_extractor_requires_opt_in_and_approved_note(tmp_path):
     with pytest.raises(ValueError):
         IngestionPipeline('kognita-pwm-ontology', registry, queue, extractor).ingest(note, 'deep')
     assert not calls
-    IngestionPipeline('kognita-pwm-ontology', registry, queue, extractor, remote_max_classification='internal').ingest(note, 'deep')
+    IngestionPipeline('kognita-pwm-ontology', registry, queue, extractor, remote_max_classification='internal').ingest(note, 'deep', submitted_by='analyst')
     assert calls == ['a']
     registry.close()
     queue.close()
@@ -212,10 +212,10 @@ def test_f09_verification_requires_evidence_and_audit(tmp_path, pipeline):
     extraction = {'entities': [{'id': 'a', 'ontology_class': 'Advisor', 'classification': 'internal', 'properties': {'name': 'Alex'}}]}
     with pytest.raises(ValueError):
         pipeline.ingest(note, 'deep', extraction=extraction, verified=True)
-    pipeline.ingest(note, 'deep', extraction=extraction, verified=True, verifier='bob', source_ref='evidence')
+    pipeline.ingest(note, 'deep', extraction=extraction, verified=True, verifier='bob', source_ref='evidence', submitted_by='analyst')
     assert tuple(pipeline.review_queue.conn.execute('select verifier, source_ref from verification_audit').fetchone()) == ('bob', 'evidence')
     with pytest.raises(ValueError):
-        pipeline.ingest(_note(tmp_path, extra='valid_to: 2000-01-01\n'), 'deep', extraction=extraction, verified=True, verifier='bob', source_ref='evidence')
+        pipeline.ingest(_note(tmp_path, extra='valid_to: 2000-01-01\n'), 'deep', extraction=extraction, verified=True, verifier='bob', source_ref='evidence', submitted_by='analyst')
 
 
 def test_f10_resolution_is_normalized(tmp_path, pipeline):
@@ -223,7 +223,7 @@ def test_f10_resolution_is_normalized(tmp_path, pipeline):
     pipeline.registry.create('Alex', 'Advisor', **scope)
     pipeline.registry.create('Alex', 'Advisor', **scope)
     e = {'id': 'a', 'ontology_class': 'Advisor', 'classification': 'internal', 'properties': {'name': ['Alex']}, 'resolution': {'status': 'matched'}}
-    result = pipeline.ingest(_note(tmp_path), 'deep', extraction={'entities': [e]})
+    result = pipeline.ingest(_note(tmp_path), 'deep', extraction={'entities': [e]}, submitted_by='analyst')
     assert result.entities[0]['properties']['name'] == 'Alex'
     assert result.entities[0]['resolution']['status'] == 'ambiguous'
     assert not result.report.conforms
@@ -267,7 +267,7 @@ def test_f15_empty_and_review_provenance(tmp_path, pipeline):
 
 def test_f16_malformed_candidates_report_violations(tmp_path, pipeline):
     note = _note(tmp_path, extra='ontology_class: Procedure\nzones: team\n')
-    result = pipeline.ingest(note, 'deep', extraction={'entities': [{'id': 'a', 'ontology_class': ['Advisor'], 'classification': 'internal'}], 'relations': [{'type': 'advises', 'source': [], 'target': 'a'}]})
+    result = pipeline.ingest(note, 'deep', extraction={'entities': [{'id': 'a', 'ontology_class': ['Advisor'], 'classification': 'internal'}], 'relations': [{'type': 'advises', 'source': [], 'target': 'a'}]}, submitted_by='analyst')
     assert not result.report.conforms
     assert note.front_matter.zones == ['team']
 
