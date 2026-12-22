@@ -20,9 +20,13 @@ def build_parser() -> argparse.ArgumentParser:
     doctor = commands.add_parser("doctor", help="check local prerequisites")
     doctor.add_argument("--vault")
     doctor.add_argument("--db")
-    index = commands.add_parser("index", help="rebuild the vault index")
+    index = commands.add_parser("index", help="sync the vault index")
     index.add_argument("--vault", required=True)
     index.add_argument("--db", default="kognos.sqlite3")
+    mode = index.add_mutually_exclusive_group()
+    mode.add_argument("--incremental", action="store_true", help="sync changed notes (default)")
+    mode.add_argument("--rebuild", action="store_true", help="rebuild the index")
+    index.add_argument("--vectorize", action="store_true", help="use local hash embeddings")
     return parser
 
 
@@ -52,9 +56,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 ok = False
         return 0 if ok else 1
     if args.command == "index":
-        index = SqliteIndex(args.db)
+        index = SqliteIndex(args.db, vectorize=args.vectorize)
         try:
-            count = index.rebuild_from_vault(args.vault)
+            if args.rebuild:
+                count = index.rebuild_from_vault(args.vault)
+            else:
+                summary = index.sync_vault(args.vault)
+                count = summary["added"] + summary["updated"] + summary["unchanged"]
+                print("Sync: " + ", ".join(f"{key}={value}" for key, value in summary.items()))
             health = FirmBrainService(index).health()
             print(f"Indexed notes: {count}\nEdges: {health['edge_count']}\nDatabase: {args.db}")
         finally:
