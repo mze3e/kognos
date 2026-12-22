@@ -34,3 +34,15 @@ from .service import FirmBrainService, KognosService, MCP_TOOLS, dispatch_mcp_to
 from .vault import load_note, load_vault
 
 __all__ += ["IndexBackend", "SqliteIndex", "check_fts5_available", "CallerContext", "CatalogFilter", "Classification", "ApprovalStatus", "FirmBrainService", "KognosService", "MCP_TOOLS", "dispatch_mcp_tool", "load_note", "load_vault"]
+
+from .ontology import (OntologyPack, EntityType, PropertyShape, RelationType, ShaclShape,
+                       ValidationReport, ValidationViolation, load_ontology_pack,
+                       register_ontology_pack, validate_entity, validate_relation, validate_note)
+from .entities import EntityRegistry, Resolution, normalize_name
+from .review import ReviewQueue
+from .ingestion import IngestionMode, IngestionPipeline, IngestionResult
+
+__all__ += ["OntologyPack", "EntityType", "PropertyShape", "RelationType", "ShaclShape",
+            "ValidationReport", "ValidationViolation", "load_ontology_pack", "register_ontology_pack",
+            "validate_entity", "validate_relation", "validate_note", "EntityRegistry", "Resolution",
+            "normalize_name", "ReviewQueue", "IngestionMode", "IngestionPipeline", "IngestionResult"]

@@ -46,3 +46,31 @@ Python 3.12 or later and SQLite with FTS5 are required. For a local checkout use
 Context packs combine FTS5 and cosine retrieval using reciprocal rank fusion. Citations include vault-relative paths, section anchors, snippets, and score breakdowns. Vector search excludes zero and negative similarity and supports `min_score` on the index API. Indexes track parser versions and reindex when they change.
 
 The core has no dependencies. Install `kognos[openai]` or `kognos[local-embeddings]` for optional providers. External providers are treated as remote unless explicitly marked local. Configure `SqliteIndex(..., remote_max_classification="internal")` to permit eligible text to leave the vault; the default sends no text. Draft and withdrawn content is never sent to remote providers; other sections must be within the configured classification ceiling.
+
+## Ontologies and staged ingestion
+
+Step 3 provides a built-in `kognita-pwm-ontology` starter pack and domain-independent ontology models. Load a custom `kognita-<domain>-ontology` pack from a Python dictionary or dataclass, a JSON file, a directory containing `ontology.json`, or an entry point in the `kognos.ontology_packs` group. Register packs with `register_ontology_pack`. Packs define entity types, property shapes, typed relations, and classification floors. Validation reports identify missing fields, invalid datatypes, cardinality, patterns, enum values, unknown classes, invalid relation targets, and insufficient classification.
+
+```python
+from kognos import EntityRegistry, IngestionPipeline, ReviewQueue, load_ontology_pack
+from kognos.vault import load_note
+
+registry = EntityRegistry("kognos.sqlite3")
+queue = ReviewQueue("kognos.sqlite3")
+note = load_note("vault/client.md", "vault")
+pipeline = IngestionPipeline(load_ontology_pack(), registry, queue)
+result = pipeline.ingest(note, "deep", extraction={"entities": [], "relations": []})
+print(result.approval_status, result.review_id)
+registry.close()
+queue.close()
+```
+
+Deep ingestion validates supplied extraction candidates and resolves names against the registry. An extractor callable can supply candidates; without one, no extraction is assumed. Unverified or invalid candidates enter review. Medium produces typed mention link candidates using registered aliases, with ambiguous matches left unresolved. Light returns section tags and keywords. All modes return staged data and retain the note's front matter and time fields. They do not modify vault files, publish facts, or insert extracted entities into the canonical registry. A trusted integration must verify sources, apply write gates, and publish separately. Entity registry merge and split events retain audit history. Back up the SQLite database to preserve the review queue and registry; index rebuilds do not rebuild them.
+
+Review listing and decisions require a trusted `CallerContext` with matching collection, zone, and classification ceiling. Decisions include reviewer identity and rationale. A nonconforming item cannot be approved; correct it and submit a newly validated item. Review approval is a workflow decision, not publication. Kognita remains responsible for authenticating callers and authorizing reviewers.
+
+```bash
+kognos validate ./vault/client.md --vault ./vault
+kognos ingest ./vault/client.md --vault ./vault --db ./kognos.sqlite3 --mode deep --extraction ./candidates.json
+kognos review --db ./kognos.sqlite3 --caller reviewer --collection policies --zone advisory --ceiling confidential
+```

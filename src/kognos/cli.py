@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import argparse
+import json
+from dataclasses import asdict
 import sqlite3
 import sys
 from collections.abc import Sequence
@@ -29,6 +31,24 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--rebuild", action="store_true", help="rebuild the index")
     index.add_argument("--vectorize", action="store_true", help="use local hash embeddings")
     index.add_argument("--drop-vectors", action="store_true", help="allow a rebuild to discard existing vectors")
+    validate = commands.add_parser("validate", help="validate a vault note against an ontology")
+    validate.add_argument("note")
+    validate.add_argument("--vault", required=True)
+    validate.add_argument("--pack", default="kognita-pwm-ontology")
+    ingest = commands.add_parser("ingest", help="stage a note for ingestion")
+    ingest.add_argument("note")
+    ingest.add_argument("--vault", required=True)
+    ingest.add_argument("--db", default="kognos.sqlite3")
+    ingest.add_argument("--pack", default="kognita-pwm-ontology")
+    ingest.add_argument("--mode", choices=("deep", "medium", "light"), required=True)
+    ingest.add_argument("--extraction", help="JSON extraction candidates")
+    review = commands.add_parser("review", help="list scoped review items")
+    review.add_argument("--db", default="kognos.sqlite3")
+    review.add_argument("--caller", required=True)
+    review.add_argument("--collection", action="append", required=True)
+    review.add_argument("--zone", action="append", required=True)
+    review.add_argument("--ceiling", choices=("public", "internal", "confidential", "restricted"), required=True)
+    review.add_argument("--status", default="in_review")
     return parser
 
 
@@ -83,6 +103,41 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 1
         finally:
             if index: index.close()
+    if args.command in ("validate", "ingest", "review"):
+        from .vault import load_note
+        from .ontology import load_ontology_pack, validate_note
+        from .entities import EntityRegistry
+        from .review import ReviewQueue
+        from .ingestion import IngestionPipeline
+        from .models import CallerContext
+        queue = registry = None
+        try:
+            if args.command == "review":
+                queue = ReviewQueue(args.db)
+                caller = CallerContext(args.caller, "review", args.collection, args.zone, args.ceiling)
+                print(json.dumps(queue.list_items(caller, args.status), indent=2))
+                return 0
+            root = Path(args.vault).resolve()
+            path = Path(args.note).resolve()
+            if not path.is_relative_to(root):
+                raise ValueError("Note must be inside the vault")
+            note = load_note(path, root)
+            pack = load_ontology_pack(args.pack)
+            if args.command == "validate":
+                report = validate_note(note, pack)
+                print(json.dumps(asdict(report), indent=2))
+                return 0 if report.conforms else 1
+            registry, queue = EntityRegistry(args.db), ReviewQueue(args.db)
+            extraction = json.loads(Path(args.extraction).read_text()) if args.extraction else None
+            result = IngestionPipeline(pack, registry, queue).ingest(note, args.mode, extraction=extraction)
+            print(json.dumps(asdict(result), indent=2, default=str))
+            return 0
+        except (ValueError, OSError, sqlite3.Error, TypeError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        finally:
+            if registry: registry.close()
+            if queue: queue.close()
     parser.print_help()
     return 0
 
