@@ -51,7 +51,7 @@ class FirmBrainService:
         unique = {(e.question_class, e.owner, e.collection, e.system, tuple(e.zones)): e for e in entries}
         return {"entries": [asdict(e) for e in unique.values()]}
 
-    def get_context_pack(self, caller: CallerContext, purpose: str, entity: str | None = None, *, query: str | None = None, query_vector: Sequence[float] | None = None, limit: int = 10, as_of_valid: str | None = None, as_of_recorded: str | None = None, rrf_k: float = 60, text_weight: float = 1, vector_weight: float = 1) -> dict:
+    def get_context_pack(self, caller: CallerContext, purpose: str, entity: str | None = None, *, query: str | None = None, query_vector: Sequence[float] | None = None, limit: int = 10, as_of_valid: str | None = None, as_of_recorded: str | None = None, rrf_k: float = 60, text_weight: float = 1, vector_weight: float = 1, depth: int = 1, link_types: Sequence[str] | None = None, direction: str = "out") -> dict:
         if limit < 1 or not all(math.isfinite(x) for x in (rrf_k, text_weight, vector_weight)) or rrf_k < 0 or text_weight < 0 or vector_weight < 0:
             raise ValueError("Invalid ranking parameters")
         now = datetime.now(timezone.utc).isoformat()
@@ -94,8 +94,9 @@ class FirmBrainService:
             record = records.get(entity)
             if record:
                 visible = {k: record[k] for k in ("note_id", "title", "ontology_class", "collection", "classification", "owner", "content_hash")}
-                neighbours = [asdict(n) for n in self.index.neighbours(entity, max_hops=1, filters=f) if n.note_id in records]
+                neighbours = [asdict(n) for n in self.index.neighbours(entity, depth=depth, link_types=link_types, direction=direction, filters=f) if n.note_id in records]
                 result["entity"] = {**visible, "neighbours": neighbours}
+                result["graph_paths"] = neighbours
         return result
 
     def get_playbook(self, caller: CallerContext, key: str) -> dict:

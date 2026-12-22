@@ -38,6 +38,8 @@ dependencies = []
 [project.optional-dependencies]
 openai = ["openai>=1"]
 local-embeddings = ["sentence-transformers>=3"]
+postgres = ["psycopg[binary]>=3.1", "pgvector>=0.3"]
+neo4j = ["neo4j>=5.0"]
 dev = [
     "pytest>=8.0.0",
 ]
