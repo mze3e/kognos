@@ -1,0 +1,44 @@
+import pytest
+from kognos.index import check_fts5_available
+from kognos.models import CatalogFilter
+from kognos.vault import load_note
+
+
+def test_fts_and_safe_special_characters(setup):
+    _, index, _ = setup
+    assert check_fts5_available()
+    assert index.search_text('alpha')
+    assert index.search_text('"alpha" OR (policy)')
+    assert index.search_text('!!!') == []
+    assert all(h.anchor != 'secret' for h in index.search_text('alpha', filters=CatalogFilter(max_classification='internal')))
+
+
+def test_catalog_filters(setup):
+    _, index, _ = setup
+    assert len(index.filter_catalog(CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal'))) == 2
+    assert len(index.filter_catalog(CatalogFilter(allow_drafts=True))) == 3
+    assert not index.filter_catalog(CatalogFilter(collections=['other']))
+    assert not index.filter_catalog(CatalogFilter(zones=['other']))
+    assert not index.filter_catalog(CatalogFilter(max_classification='public'))
+    assert not index.filter_catalog(CatalogFilter(ontology_class='Policy', as_of_valid='2019-01-01'))
+    assert not index.filter_catalog(CatalogFilter(ontology_class='Policy', as_of_recorded='2019-01-01'))
+
+
+def test_graph_traversal(setup):
+    _, index, _ = setup
+    assert {n.note_id for n in index.neighbours('a', max_hops=1)} == {'b', 'old'}
+    assert {n.note_id for n in index.neighbours('a', max_hops=3)} == {'b', 'c', 'old'}
+    assert {n.note_id for n in index.neighbours('a', relation='related')} == {'b'}
+    assert {n.note_id for n in index.neighbours('b', max_hops=1, direction='in')} == {'a'}
+    with pytest.raises(ValueError):
+        index.neighbours('a', direction='invalid')
+
+
+def test_vectors_remove_and_rebuild(setup):
+    vault, index, _ = setup
+    index.index_note(load_note(vault / 'a.md', vault), [1, 0])
+    assert index.search_vector([1, 0])[0].score == pytest.approx(1)
+    assert not index.search_vector([0, 0])
+    assert index.remove_note('a') and not index.remove_note('a')
+    assert index.rebuild_from_vault(vault) == 3
+    assert len(index.filter_catalog()) == 2

@@ -1,0 +1,169 @@
+"""Read the supported, deliberately small YAML front matter subset."""
+from __future__ import annotations
+
+import ast
+import hashlib
+import re
+from dataclasses import fields
+from datetime import date, datetime, timezone
+from pathlib import Path
+
+from .models import NoteFrontMatter, NoteSection, SectionOverride, TypedLink, VaultNote, classification_rank
+
+
+def _uncomment(value: str) -> str:
+    quote = None
+    escaped = False
+    for i, char in enumerate(value):
+        if escaped:
+            escaped = False
+        elif char == "\\" and quote == '"':
+            escaped = True
+        elif char in "\"'":
+            if quote == char:
+                quote = None
+            elif quote is None:
+                quote = char
+        elif char == "#" and quote is None and (i == 0 or value[i - 1].isspace()):
+            return value[:i].rstrip()
+    return value.strip()
+
+
+def _scalar(value: str):
+    value = _uncomment(value).strip()
+    if not value or value.lower() in ("null", "none", "~"):
+        return None
+    if value.lower() in ("true", "false"):
+        return value.lower() == "true"
+    if value.startswith("[[") and value.endswith("]]"):
+        return value
+    if value.startswith("[") and value.endswith("]"):
+        return [_scalar(part) for part in re.split(r",(?=(?:[^\"']|\"[^\"]*\"|'[^']*')*$)", value[1:-1]) if part.strip()]
+    if value[0] in "\"'" and value[-1:] == value[0]:
+        try:
+            return ast.literal_eval(value)
+        except (ValueError, SyntaxError):
+            return value[1:-1]
+    return value
+
+
+def parse_front_matter(text: str) -> tuple[dict, str]:
+    lines = text.splitlines(keepends=True)
+    if not lines or lines[0].strip() != "---":
+        return {}, text
+    end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
+    if end is None:
+        raise ValueError("Unclosed front matter")
+    data: dict = {}
+    current = None
+    item = None
+    for line in lines[1:end]:
+        stripped = line.strip()
+        if not stripped or stripped.startswith("#"):
+            continue
+        indent = len(line) - len(line.lstrip())
+        if indent == 0 and ":" in stripped:
+            key, value = stripped.split(":", 1)
+            current = key.strip()
+            data[current] = _scalar(value) if _uncomment(value).strip() else []
+            item = None
+        elif current and stripped.startswith("- "):
+            if not isinstance(data[current], list):
+                raise ValueError(f"Invalid list: {current}")
+            value = stripped[2:].strip()
+            if re.match(r"^[\w-]+:\s", value):
+                key, val = value.split(":", 1)
+                item = {key: _scalar(val)}
+                data[current].append(item)
+            else:
+                data[current].append(_scalar(value))
+                item = None
+        elif current and item is not None and ":" in stripped:
+            key, value = stripped.split(":", 1)
+            item[key.strip()] = _scalar(value)
+        else:
+            raise ValueError(f"Unsupported front matter: {stripped}")
+    return data, "".join(lines[end + 1:])
+
+
+def slugify(heading: str) -> str:
+    return re.sub(r"-+", "-", re.sub(r"[^\w\s-]", "", heading.lower()).strip().replace(" ", "-")) or "section"
+
+
+def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
+    overrides = {s.anchor: s.classification for s in fm.sections}
+    result = []
+    counts: dict[str, int] = {}
+    heading, level, anchor, content = "", 0, "root", []
+    def flush():
+        if content or level:
+            result.append(NoteSection(anchor, heading, level, "".join(content).strip(), overrides.get(anchor, fm.classification)))
+    for line in body.splitlines(keepends=True):
+        match = re.match(r"^(#{1,3})\s+(.+?)\s*#*\s*$", line.rstrip())
+        if match:
+            flush()
+            heading, level = match.group(2), len(match.group(1))
+            base = slugify(heading)
+            counts[base] = counts.get(base, 0) + 1
+            anchor = base if counts[base] == 1 else f"{base}-{counts[base]}"
+            content = []
+        else:
+            content.append(line)
+    flush()
+    return result
+
+
+def extract_links(body: str, note_id: str, supersedes: str | None = None) -> list[TypedLink]:
+    pattern = r"(?:(?P<relation>[\w-]+)::\s*)?\[\[(?P<target>[^\]|]+)(?:\|[^\]]*)?\]\]"
+    links = [TypedLink(note_id, m.group("target").strip(), m.group("relation") or "links_to") for m in re.finditer(pattern, body)]
+    if supersedes:
+        target = re.sub(r"^\[\[|\]\]$", "", str(supersedes)).split("|")[0]
+        links.append(TypedLink(note_id, target, "supersedes"))
+    return links
+
+
+def content_hash(text: str) -> str:
+    return "sha256:" + hashlib.sha256(text.replace("\r\n", "\n").replace("\r", "\n").encode()).hexdigest()
+
+
+def load_note(path: Path | str, vault_root: Path | str) -> VaultNote:
+    path, root = Path(path), Path(vault_root)
+    raw = path.read_text(encoding="utf-8")
+    data, body = parse_front_matter(raw)
+    known = {f.name for f in fields(NoteFrontMatter)} - {"extra"}
+    kwargs = {k: v for k, v in data.items() if k in known}
+    kwargs["sections"] = [SectionOverride(**x) for x in (kwargs.get("sections") or [])]
+    kwargs["zones"] = kwargs.get("zones") or []
+    kwargs["extra"] = {k: v for k, v in data.items() if k not in known}
+    fm = NoteFrontMatter(**kwargs)
+    classification_rank(fm.classification)
+    for override in fm.sections:
+        classification_rank(override.classification)
+    note_id = path.relative_to(root).with_suffix("").as_posix()
+    digest = fm.content_hash or content_hash(raw)
+    return VaultNote(note_id, path, fm, body, parse_sections(body, fm), extract_links(body, note_id, fm.supersedes), digest, raw)
+
+
+def load_vault(vault_root: Path | str) -> list[VaultNote]:
+    root = Path(vault_root)
+    return [load_note(p, root) for p in sorted(root.rglob("*.md")) if not any(part.startswith(".") for part in p.relative_to(root).parts)]
+
+
+def _instant(value: str | date | datetime) -> datetime:
+    if isinstance(value, datetime):
+        result = value
+    elif isinstance(value, date):
+        result = datetime.combine(value, datetime.min.time())
+    else:
+        result = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+    return result.replace(tzinfo=timezone.utc) if result.tzinfo is None else result.astimezone(timezone.utc)
+
+
+def is_active_at(note_or_fm: VaultNote | NoteFrontMatter, as_of_valid: str | None = None, as_of_recorded: str | None = None) -> bool:
+    fm = note_or_fm.front_matter if isinstance(note_or_fm, VaultNote) else note_or_fm
+    now = datetime.now(timezone.utc)
+    for start, end, when in ((fm.valid_from, fm.valid_to, as_of_valid), (fm.recorded_at, fm.recorded_until, as_of_recorded)):
+        t = _instant(when) if when else now
+        if (start and _instant(start) > t) or (end and t >= _instant(end)):
+            return False
+    return True
