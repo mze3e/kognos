@@ -16,7 +16,7 @@ from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
 from .vault import _instant, load_note, vault_paths, extract_links
 
-PARSER_VERSION = "2"
+PARSER_VERSION = "3"
 
 
 def check_fts5_available() -> bool:
@@ -105,7 +105,7 @@ class SqliteIndex:
         if embedding is None and self.embedding_provider:
             local = getattr(self.embedding_provider, "is_local", False) is True
             allowed = [(i, section) for i, section in enumerate(note.sections)
-                       if (section.heading.strip() or section.body.strip()) and (local or (f.approval_status not in ("draft", "withdrawn")
+                       if (section.heading.strip() or section.body.strip()) and (local or (f.approval_status == "approved"
                        and self.remote_max_classification is not None
                        and classification_at_most(section.classification, self.remote_max_classification)))]
             if allowed:
@@ -129,6 +129,8 @@ class SqliteIndex:
         self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('last_indexed_at',?)", (now,))
 
     def index_note(self, note: VaultNote, embedding: Sequence[float] | None = None) -> None:
+        if self.conn.execute("SELECT 1 FROM vectors WHERE note_id != ? LIMIT 1", (note.note_id,)).fetchone():
+            self.validate_embedding_provider()
         with self.conn:
             self._index(note, embedding)
             if self.embedding_provider:
@@ -321,17 +323,23 @@ class SqliteIndex:
         snapshot = getattr(f, "_catalog_snapshot", None)
         visible = set(snapshot) if snapshot is not None else ({r["note_id"] for r in self.filter_catalog(f, limit=2**31-1)} if filters else None)
         permitted = [r for r in self.conn.execute("SELECT * FROM edges") if r["classification"] and classification_at_most(r["classification"], f.max_classification) and (visible is None or (r["source_id"] in visible and r["target_id"] in visible))]
-        self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS visible_edges (source_id TEXT, target_id TEXT, relation TEXT)")
-        self.conn.execute("DELETE FROM visible_edges")
-        self.conn.executemany("INSERT INTO visible_edges VALUES (?,?,?)", [(r["source_id"], r["target_id"], r["relation"]) for r in permitted])
-        arcs = []
-        if direction in ("out", "both"): arcs.append("SELECT source_id AS src, target_id AS dst, relation FROM visible_edges")
-        if direction in ("in", "both"): arcs.append("SELECT target_id AS src, source_id AS dst, relation FROM visible_edges")
-        sql = f"""WITH RECURSIVE arcs AS ({' UNION '.join(arcs)}), walk(node, source, rel, hops, path) AS (
-          SELECT dst, src, relation, 1, json_array(?, dst) FROM arcs WHERE src=? AND (? IS NULL OR relation=?) AND dst!=?
-          UNION ALL
-          SELECT a.dst, a.src, a.relation, w.hops+1, json_insert(w.path, '$[#]', a.dst) FROM walk w JOIN arcs a ON a.src=w.node
-          WHERE w.hops < ? AND (? IS NULL OR a.relation=?) AND NOT EXISTS (SELECT 1 FROM json_each(w.path) WHERE value=a.dst)
-        ) SELECT node, source, rel, MIN(hops) FROM walk GROUP BY node, source, rel ORDER BY MIN(hops), node"""
-        rows = self.conn.execute(sql, (note_id, note_id, relation, relation, note_id, max_hops, relation, relation))
-        return [NeighbourHit(*row) for row in rows]
+        try:
+            self.conn.execute("CREATE TEMP TABLE IF NOT EXISTS visible_edges (source_id TEXT, target_id TEXT, relation TEXT)")
+            self.conn.execute("DELETE FROM visible_edges")
+            self.conn.executemany("INSERT INTO visible_edges VALUES (?,?,?)", [(r["source_id"], r["target_id"], r["relation"]) for r in permitted])
+            arcs = []
+            if direction in ("out", "both"): arcs.append("SELECT source_id AS src, target_id AS dst, relation FROM visible_edges")
+            if direction in ("in", "both"): arcs.append("SELECT target_id AS src, source_id AS dst, relation FROM visible_edges")
+            sql = f"""WITH RECURSIVE arcs AS ({' UNION '.join(arcs)}), walk(node, source, rel, hops, path) AS (
+              SELECT dst, src, relation, 1, json_array(?, dst) FROM arcs WHERE src=? AND (? IS NULL OR relation=?) AND dst!=?
+              UNION ALL
+              SELECT a.dst, a.src, a.relation, w.hops+1, json_insert(w.path, '$[#]', a.dst) FROM walk w JOIN arcs a ON a.src=w.node
+              WHERE w.hops < ? AND (? IS NULL OR a.relation=?) AND NOT EXISTS (SELECT 1 FROM json_each(w.path) WHERE value=a.dst)
+            ) SELECT node, source, rel, MIN(hops) FROM walk GROUP BY node, source, rel ORDER BY MIN(hops), node"""
+            rows = self.conn.execute(sql, (note_id, note_id, relation, relation, note_id, max_hops, relation, relation))
+            result = [NeighbourHit(*row) for row in rows]
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+        return result

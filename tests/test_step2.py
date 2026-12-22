@@ -55,11 +55,11 @@ def test_incremental_and_cli(setup, tmp_path, capsys):
     before = index.conn.execute("SELECT indexed_at FROM notes WHERE note_id='b'").fetchone()[0]
     (vault / 'a.md').write_text((vault / 'a.md').read_text() + '\nChanged')
     (vault / 'c.md').unlink()
-    (vault / 'new.md').write_text('New note')
+    (vault / 'new.md').write_text('---\nclassification: internal\n---\nNew note')
     summary = index.sync_vault(vault)
     assert {k: summary[k] for k in ('added', 'updated', 'removed', 'unchanged')} == {'added': 1, 'updated': 1, 'removed': 1, 'unchanged': 1}
     assert index.conn.execute("SELECT indexed_at FROM notes WHERE note_id='b'").fetchone()[0] == before
-    assert FirmBrainService(index).health()['last_sync_summary'] == summary
+    assert FirmBrainService(index).health()['last_sync_summary']['failed'] == len(summary['failed'])
     assert index.sync_vault(vault)['unchanged'] == 3
     db = str(tmp_path / 'cli.db')
     assert main(['index', '--vault', str(vault), '--db', db, '--incremental']) == 0

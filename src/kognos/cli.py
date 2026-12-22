@@ -42,9 +42,15 @@ def build_parser() -> argparse.ArgumentParser:
     ingest.add_argument("--pack", default="kognita-pwm-ontology")
     ingest.add_argument("--mode", choices=("deep", "medium", "light"), required=True)
     ingest.add_argument("--extraction", help="JSON extraction candidates")
+    ingest.add_argument("--actor", help="Identity submitting the review")
     review = commands.add_parser("review", help="list scoped review items")
     review.add_argument("--db", default="kognos.sqlite3")
-    review.add_argument("--caller", required=True)
+    review.add_argument("action", nargs="?", choices=("list", "decide"), default="list")
+    review.add_argument("--id")
+    review.add_argument("--decision", choices=("approve", "reject"))
+    review.add_argument("--actor")
+    review.add_argument("--reason")
+    review.add_argument("--caller")
     review.add_argument("--collection", action="append", required=True)
     review.add_argument("--zone", action="append", required=True)
     review.add_argument("--ceiling", choices=("public", "internal", "confidential", "restricted"), required=True)
@@ -114,8 +120,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         try:
             if args.command == "review":
                 queue = ReviewQueue(args.db)
-                caller = CallerContext(args.caller, "review", args.collection, args.zone, args.ceiling)
-                print(json.dumps(queue.list_items(caller, args.status), indent=2))
+                actor = args.actor if args.action == "decide" else args.caller
+                if not actor:
+                    raise ValueError("Caller or actor is required")
+                caller = CallerContext(actor, "review", args.collection, args.zone, args.ceiling, allow_drafts=True)
+                if args.action == "decide":
+                    if not args.id or not args.decision or not args.reason:
+                        raise ValueError("Decision requires id, decision and reason")
+                    queue.decide(args.id, caller, args.decision, args.reason)
+                    print(json.dumps(queue.get(args.id, caller), indent=2))
+                else:
+                    print(json.dumps(queue.list_items(caller, args.status), indent=2))
                 return 0
             root = Path(args.vault).resolve()
             path = Path(args.note).resolve()
@@ -129,10 +144,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 return 0 if report.conforms else 1
             registry, queue = EntityRegistry(args.db), ReviewQueue(args.db)
             extraction = json.loads(Path(args.extraction).read_text()) if args.extraction else None
-            result = IngestionPipeline(pack, registry, queue).ingest(note, args.mode, extraction=extraction)
+            result = IngestionPipeline(pack, registry, queue).ingest(note, args.mode, extraction=extraction, submitted_by=args.actor)
             print(json.dumps(asdict(result), indent=2, default=str))
-            return 0
-        except (ValueError, OSError, sqlite3.Error, TypeError) as exc:
+            return 0 if result.report.conforms else 1
+        except (ValueError, OSError, sqlite3.Error, TypeError, LookupError) as exc:
             print(f"Error: {exc}", file=sys.stderr)
             return 1
         finally:

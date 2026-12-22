@@ -43,14 +43,14 @@ def test_pack_loading_and_validation(tmp_path, custom):
 def test_registry_merge_split_and_ambiguity(tmp_path):
     db = str(tmp_path / "db")
     registry = EntityRegistry(db)
-    a = registry.create("Alex", "Person", aliases=["A", "Al"])
-    b = registry.create("Blair", "Person", aliases=["B"])
-    registry.add_alias(b, "A")
+    a = registry.create("Alex", "Person", aliases=["A", "Al"], actor="admin", reason="test", collection="docs", zones=["team"], classification="internal")
+    b = registry.create("Blair", "Person", aliases=["B"], actor="admin", reason="test", collection="docs", zones=["team"], classification="internal")
+    registry.add_alias(b, "A", actor="admin", reason="test")
     assert registry.resolve("a").status == "ambiguous"
-    registry.merge(a, b)
+    registry.merge(a, b, actor="admin", reason="test")
     assert registry.canonical_id(b) == a
     assert registry.resolve("Blair").entity_id == a
-    c = registry.split(a, "Blair", ["Blair", "B"])
+    c = registry.split(a, "Blair", ["Blair", "B"], actor="admin", reason="test")
     assert registry.resolve("B").entity_id == c
     assert [x["kind"] for x in registry.history(a)] == ["create", "merge", "split"]
     registry.close()
@@ -61,9 +61,9 @@ def test_registry_merge_split_and_ambiguity(tmp_path):
 
 def test_review_scope_and_decisions(tmp_path):
     queue = ReviewQueue(str(tmp_path / "db"))
-    caller = CallerContext("reviewer", "review", ["docs"], ["team"], "confidential")
+    caller = CallerContext("reviewer", "review", ["docs"], ["team"], "confidential", allow_drafts=True)
     other = CallerContext("other", "review", ["docs"], ["team"], "public")
-    item = queue.enqueue({"text": "private"}, ValidationReport(), collection="docs", zones=["team"], classification="internal")
+    item = queue.enqueue({"text": "private"}, ValidationReport(), collection="docs", zones=["team"], classification="internal", submitted_by="submitter")
     assert not queue.list_items(other)
     with pytest.raises(LookupError):
         queue.decide(item, other, "approve", "ok")
@@ -71,11 +71,11 @@ def test_review_scope_and_decisions(tmp_path):
     assert queue.get(item, caller)["status"] == "approved"
     assert queue.history(item, caller)[0]["reviewer"] == "reviewer"
     for decision, status in [("reject", "rejected"), ("request_changes", "changes_requested")]:
-        ident = queue.enqueue({}, ValidationReport(), collection="docs", zones=["team"], classification="internal")
+        ident = queue.enqueue({}, ValidationReport(), collection="docs", zones=["team"], classification="internal", submitted_by="submitter")
         queue.decide(ident, caller, decision, "reason")
         assert queue.get(ident, caller)["status"] == status
     bad = ValidationReport(False, [ValidationViolation("shape", "name", "Violation", "missing")])
-    ident = queue.enqueue({}, bad, collection="docs", zones=["team"], classification="internal")
+    ident = queue.enqueue({}, bad, collection="docs", zones=["team"], classification="internal", submitted_by="submitter")
     with pytest.raises(ValueError):
         queue.decide(ident, caller, "approve", "reason")
     queue.close()
@@ -91,7 +91,7 @@ def test_ingestion_and_cli(tmp_path, custom, capsys):
     note = load_note(path, vault)
     db = str(tmp_path / "db")
     registry, queue = EntityRegistry(db), ReviewQueue(db)
-    registry.create("Alex", "Person")
+    registry.create("Alex", "Person", actor="admin", reason="test", collection="docs", zones=["team"], classification="internal")
     pipeline = IngestionPipeline(custom, registry, queue)
     deep = pipeline.ingest(note, "deep", extraction={"entities": [entity(properties={})]})
     assert deep.approval_status == "in_review" and not deep.report.conforms
@@ -100,7 +100,7 @@ def test_ingestion_and_cli(tmp_path, custom, capsys):
     assert medium.links[0]["wikilink"]
     light = pipeline.ingest(note, "light")
     assert "Project" in light.tags[0]["ontology_classes"]
-    verified = pipeline.ingest(note, "deep", extraction={"entities": [entity()]}, verified=True)
+    verified = pipeline.ingest(note, "deep", extraction={"entities": [entity()]}, verified=True, verifier="reviewer", source_ref="evidence")
     assert verified.report.conforms and verified.approval_status == "draft"
     registry.close()
     queue.close()

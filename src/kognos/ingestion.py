@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from collections import Counter
 from enum import StrEnum
 import re
 from typing import Any, Callable
@@ -10,7 +11,7 @@ from .entities import EntityRegistry
 from .models import VaultNote, classification_rank
 from .ontology import OntologyPack, ValidationReport, load_ontology_pack, validate_entity, validate_note, validate_relation
 from .review import ReviewQueue
-from .vault import content_hash
+from .vault import content_hash, is_active_at
 
 
 class IngestionMode(StrEnum):
@@ -35,13 +36,14 @@ class IngestionResult:
 
 
 class IngestionPipeline:
-    def __init__(self, pack: OntologyPack | Any, registry: EntityRegistry, review_queue: ReviewQueue, extractor: Callable[[VaultNote], dict] | None = None):
+    def __init__(self, pack: OntologyPack | Any, registry: EntityRegistry, review_queue: ReviewQueue, extractor: Callable[[VaultNote], dict] | None = None, *, remote_max_classification: str | None = None):
         self.pack = load_ontology_pack(pack)
         self.registry = registry
         self.review_queue = review_queue
         self.extractor = extractor
+        self.remote_max_classification = remote_max_classification
 
-    def ingest(self, note: VaultNote, mode: IngestionMode | str, *, extraction: dict | None = None, verified: bool = False) -> IngestionResult:
+    def ingest(self, note: VaultNote, mode: IngestionMode | str, *, extraction: dict | None = None, verified: bool = False, verifier: str | None = None, source_ref: str | None = None, submitted_by: str | None = None) -> IngestionResult:
         mode = IngestionMode(mode)
         # Staged output cannot inherit an approved state from an input note.
         result = IngestionResult(mode, note.note_id, "draft", content_hash(note.raw_text), note.front_matter)
@@ -49,40 +51,79 @@ class IngestionPipeline:
             names = [x.name for x in self.pack.entity_types]
             for section in note.sections:
                 words = re.findall(r"[\w]+", section.body.casefold())
-                counts = {w: words.count(w) for w in set(words) if len(w) > 3}
-                result.tags.append({"anchor": section.anchor, "classification": section.classification, "ontology_classes": [n for n in names if re.search(r"\b" + re.escape(n) + r"\b", section.body, re.I)], "keywords": sorted(counts, key=lambda w: (-counts[w], w))[:10]})
+                counts = Counter(w for w in words if len(w) > 3)
+                result.tags.append({"anchor": section.anchor, "classification": section.classification, "ontology_classes": [n for n in names if re.search(r"\b" + re.escape(re.sub(r"(?<=[a-z])(?=[A-Z])", " ", n)) + r"\b", section.body, re.I)], "keywords": sorted(counts, key=lambda w: (-counts[w], w))[:10]})
             return result
         if mode == IngestionMode.MEDIUM:
-            # Match longest aliases first and never resolve an ambiguous name by guessing.
+            # Resolve within each source section and protect existing Markdown.
             aliases = self.registry.conn.execute("SELECT DISTINCT alias FROM entity_aliases ORDER BY length(alias) DESC, alias").fetchall()
-            occupied: list[tuple[int, int]] = []
-            for row in aliases:
-                alias = row[0]
-                resolution = self.registry.resolve(alias)
-                for match in re.finditer(r"(?<!\w)" + re.escape(alias) + r"(?!\w)", note.body, re.I):
-                    if any(match.start() < end and match.end() > start for start, end in occupied):
+            for section in note.sections:
+                text = section.body
+                protected = []
+                fence = None
+                offset = 0
+                for line in text.splitlines(keepends=True):
+                    marker = re.match(r"^ {0,3}(`{3,}|~{3,})", line)
+                    if fence:
+                        protected.append((offset, offset + len(line)))
+                        if marker and marker.group(1)[0] == fence[0] and len(marker.group(1)) >= len(fence) and not line[marker.end():].strip():
+                            fence = None
+                    elif marker:
+                        fence = marker.group(1)
+                        protected.append((offset, offset + len(line)))
+                    offset += len(line)
+                protected.extend(m.span() for m in re.finditer(r"\[\[[\s\S]*?\]\]|(`+)(?:[\s\S]*?)(?<!`)\1(?!`)", text))
+                occupied = list(protected)
+                for row in aliases:
+                    alias = row[0]
+                    resolution = self.registry.resolve(alias, collection=note.front_matter.collection, zones=note.front_matter.zones, max_classification=section.classification)
+                    if resolution.status == "unmatched":
                         continue
-                    occupied.append(match.span())
-                    result.links.append({"mention": match.group(), "ontology_class": self.registry.get(resolution.entity_id)["ontology_class"] if resolution.entity_id else None, "entity_id": resolution.entity_id, "status": resolution.status, "candidates": list(resolution.candidates), "wikilink": f"[[{resolution.entity_id}|{match.group()}]]" if resolution.entity_id else None, "relation": "mentions"})
+                    pattern = r"\s+".join(re.escape(part) for part in alias.split())
+                    if not pattern:
+                        continue
+                    for match in re.finditer(r"(?<!\w)" + pattern + r"(?!\w)", text, re.I):
+                        if any(match.start() < end and match.end() > start for start, end in occupied):
+                            continue
+                        occupied.append(match.span())
+                        entity = self.registry.get(resolution.entity_id) if resolution.entity_id else None
+                        target = entity["provenance"].get("note_id") if entity else None
+                        target = target if isinstance(target, str) and target.strip() else resolution.entity_id
+                        result.links.append({"mention": match.group(), "anchor": section.anchor, "classification": section.classification, "ontology_class": entity["ontology_class"] if entity else None, "entity_id": resolution.entity_id, "target_note_id": target, "status": resolution.status, "candidates": list(resolution.candidates), "wikilink": f"[[{target}|{match.group()}]]" if target else None, "relation": "mentions"})
             return result
+        if note.front_matter.approval_status == "withdrawn" or not is_active_at(note):
+            raise ValueError("Cannot ingest inactive or withdrawn note")
+        if verified and (not verifier or not verifier.strip() or not source_ref or not source_ref.strip()):
+            raise ValueError("Verified ingestion requires verifier and source reference")
+        if extraction is None and self.extractor and getattr(self.extractor, "is_local", False) is not True:
+            ceiling = self.remote_max_classification
+            if ceiling is None or note.front_matter.approval_status != "approved" or any(classification_rank(s.classification) > classification_rank(ceiling) for s in note.sections) or classification_rank(note.front_matter.classification) > classification_rank(ceiling):
+                raise ValueError("Remote extraction requires explicit egress authorization")
         data = extraction if extraction is not None else (self.extractor(note) if self.extractor else {})
         if not isinstance(data, dict) or not isinstance(data.get("entities", []), list) or not isinstance(data.get("relations", []), list):
             raise ValueError("Extraction must contain entity and relation lists")
         result.entities = [dict(e) for e in data.get("entities", [])]
         result.relations = [dict(r) for r in data.get("relations", [])]
-        report = validate_note(note, self.pack)
+        report = ValidationReport()
+        if not result.entities and not result.relations:
+            report.add("ontology", "extraction", "Extraction is empty", note_id=note.note_id)
         for entity in result.entities:
+            entity.pop("resolution", None)
+            props = entity.get("properties")
+            if isinstance(props, dict) and isinstance(props.get("name"), list) and len(props["name"]) == 1:
+                props["name"] = props["name"][0]
+            entity["resolution"] = {"status": "unmatched", "entity_id": None, "candidates": []}
             # Extraction cannot lower the source document's effective classification.
             try:
-                if classification_rank(entity.get("classification", "")) < max(classification_rank(c) for c in [note.front_matter.classification, *(s.classification for s in note.sections)]):
+                if classification_rank(entity.get("classification", "")) < classification_rank(next((s.classification for s in note.sections if s.anchor == entity.get("anchor")), note.front_matter.classification)):
                     report.add("ontology", "classification", "Entity classification is below its source", entity.get("id"), note.note_id)
-            except ValueError:
+            except (ValueError, TypeError):
                 pass
             er = validate_entity(entity, self.pack, note_id=note.note_id)
             report.violations.extend(er.violations)
             name = entity.get("properties", {}).get("name") if isinstance(entity.get("properties"), dict) else None
             if isinstance(name, str):
-                resolution = self.registry.resolve(name, entity.get("ontology_class"))
+                resolution = self.registry.resolve(name, entity.get("ontology_class") if isinstance(entity.get("ontology_class"), str) else None, collection=note.front_matter.collection, zones=note.front_matter.zones, max_classification=next((s.classification for s in note.sections if s.anchor == entity.get("anchor")), note.front_matter.classification))
                 entity["resolution"] = {"status": resolution.status, "entity_id": resolution.entity_id, "candidates": list(resolution.candidates)}
                 if resolution.status == "ambiguous":
                     report.add("resolution", "name", "Ambiguous entity match", entity.get("id"), note.note_id)
@@ -98,5 +139,10 @@ class IngestionPipeline:
             result.approval_status = "in_review"
             # The queue contains the entire note candidate, so use the highest section classification.
             ceiling = max([note.front_matter.classification, *(s.classification for s in note.sections), *(e.get("classification") for e in result.entities if e.get("classification") in ("public", "internal", "confidential", "restricted"))], key=classification_rank)
-            result.review_id = self.review_queue.enqueue({"note_id": note.note_id, "content_hash": result.content_hash, "entities": result.entities, "relations": result.relations, "verified": verified}, report, collection=note.front_matter.collection, zones=note.front_matter.zones, classification=ceiling)
+            result.review_id = self.review_queue.enqueue({"note_id": note.note_id, "path": str(note.path), "source_path": str(getattr(note, "source_path", note.path.resolve())), "content_hash": result.content_hash, "pack": {"name": self.pack.name, "version": getattr(self.pack, "version", None)}, "valid_from": note.front_matter.valid_from, "valid_to": note.front_matter.valid_to, "recorded_at": note.front_matter.recorded_at, "recorded_until": note.front_matter.recorded_until, "source_ref": note.front_matter.source_ref, "section_anchors": [s.anchor for s in note.sections], "entities": result.entities, "relations": result.relations, "verified": verified}, report, collection=note.front_matter.collection, zones=note.front_matter.zones, classification=ceiling, submitted_by=submitted_by)
+        if verified and report.conforms:
+            from datetime import datetime, timezone
+            from uuid import uuid4
+            with self.review_queue.conn:
+                self.review_queue.conn.execute("INSERT INTO verification_audit VALUES (?, ?, ?, ?, ?, ?)", (str(uuid4()), note.note_id, result.content_hash, verifier, source_ref, datetime.now(timezone.utc).isoformat()))
         return result

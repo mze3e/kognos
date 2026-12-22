@@ -7,6 +7,7 @@ import json
 import sqlite3
 import unicodedata
 from uuid import uuid4
+from .models import classification_at_most, classification_rank
 
 
 def normalize_name(value: str) -> str:
@@ -35,6 +36,11 @@ class EntityRegistry:
         CREATE TABLE IF NOT EXISTS entity_events (event_id TEXT PRIMARY KEY, kind TEXT NOT NULL, entity_id TEXT NOT NULL, other_id TEXT, details TEXT NOT NULL, timestamp TEXT NOT NULL);
         """)
         self.conn.execute("PRAGMA foreign_keys=ON")
+        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(entity_registry)")}
+        for name, definition in (("collection", "TEXT NOT NULL DEFAULT ''"), ("zones", "TEXT NOT NULL DEFAULT '[]'"), ("classification", "TEXT NOT NULL DEFAULT 'restricted'")):
+            if name not in columns:
+                self.conn.execute(f"ALTER TABLE entity_registry ADD COLUMN {name} {definition}")
+        self.conn.commit()
 
     def close(self):
         self.conn.close()
@@ -52,15 +58,19 @@ class EntityRegistry:
                 return entity_id
             entity_id = row[0]
 
-    def create(self, name: str, ontology_class: str, *, aliases: list[str] | None = None, provenance: dict | None = None, entity_id: str | None = None) -> str:
+    def create(self, name: str, ontology_class: str, *, aliases: list[str] | None = None, provenance: dict | None = None, entity_id: str | None = None, actor: str, reason: str, collection: str, zones: list[str], classification: str) -> str:
+        self._check_actor(actor, reason)
+        classification_rank(classification)
+        if not collection or not zones or isinstance(zones, str) or not all(isinstance(z, str) and z for z in zones):
+            raise ValueError("Entity scope is required")
         if not normalize_name(name) or not ontology_class:
             raise ValueError("Name and ontology class are required")
         entity_id = entity_id or str(uuid4())
         with self.conn:
-            self.conn.execute("INSERT INTO entity_registry VALUES (?, ?, ?, ?, NULL)", (entity_id, name, ontology_class, json.dumps(provenance or {}, sort_keys=True)))
+            self.conn.execute("INSERT INTO entity_registry (id,name,ontology_class,provenance,redirect,collection,zones,classification) VALUES (?, ?, ?, ?, NULL, ?, ?, ?)", (entity_id, name, ontology_class, json.dumps(provenance or {}, sort_keys=True), collection, json.dumps(zones), classification))
             for alias in [name, *(aliases or [])]:
                 self._alias(entity_id, alias)
-            self._event("create", entity_id, None, {"name": name, "provenance": provenance or {}})
+            self._event("create", entity_id, None, {"name": name, "provenance": provenance or {}, "actor": actor, "reason": reason})
         return entity_id
 
     def _alias(self, entity_id: str, alias: str):
@@ -69,15 +79,28 @@ class EntityRegistry:
             raise ValueError("Empty alias")
         self.conn.execute("INSERT OR IGNORE INTO entity_aliases VALUES (?, ?, ?)", (entity_id, alias, key))
 
-    def add_alias(self, entity_id: str, alias: str):
+    @staticmethod
+    def _check_actor(actor, reason):
+        if not isinstance(actor, str) or not actor.strip() or not isinstance(reason, str) or not reason.strip():
+            raise ValueError("Actor and reason are required")
+
+    def add_alias(self, entity_id: str, alias: str, *, actor: str, reason: str):
+        self._check_actor(actor, reason)
         entity_id = self.canonical_id(entity_id)
         with self.conn:
             self._alias(entity_id, alias)
-            self._event("alias", entity_id, None, {"alias": alias})
+            self._event("alias", entity_id, None, {"alias": alias, "actor": actor, "reason": reason})
 
-    def resolve(self, mention: str, ontology_class: str | None = None) -> Resolution:
+    def resolve(self, mention: str, ontology_class: str | None = None, *, collection: str | None = None, zones: list[str] | None = None, max_classification: str | None = None) -> Resolution:
         rows = self.conn.execute("SELECT e.id FROM entity_aliases a JOIN entity_registry e ON e.id=a.entity_id WHERE a.lookup_key=? AND (? IS NULL OR e.ontology_class=?)", (normalize_name(mention), ontology_class, ontology_class)).fetchall()
-        ids = tuple(sorted({self.canonical_id(row[0]) for row in rows}))
+        ids_set = set()
+        for row in rows:
+            ident = self.canonical_id(row[0])
+            entity = self.conn.execute("SELECT collection,zones,classification FROM entity_registry WHERE id=?", (ident,)).fetchone()
+            if collection is not None and (entity[0] != collection or not set(json.loads(entity[1])) & set(zones or []) or not classification_at_most(entity[2], max_classification or "public")):
+                continue
+            ids_set.add(ident)
+        ids = tuple(sorted(ids_set))
         return Resolution("matched" if len(ids) == 1 else "ambiguous" if ids else "unmatched", ids[0] if len(ids) == 1 else None, ids)
 
     def get(self, entity_id: str) -> dict:
@@ -91,21 +114,35 @@ class EntityRegistry:
     def _event(self, kind: str, entity_id: str, other_id: str | None, details: dict):
         self.conn.execute("INSERT INTO entity_events VALUES (?, ?, ?, ?, ?, ?)", (str(uuid4()), kind, entity_id, other_id, json.dumps(details, sort_keys=True), _now()))
 
-    def merge(self, canonical_id: str, merged_id: str):
+    def merge(self, canonical_id: str, merged_id: str, *, actor: str, reason: str):
+        self._check_actor(actor, reason)
+        self.conn.execute("BEGIN IMMEDIATE")
+        try:
+            self._merge(canonical_id, merged_id, actor, reason)
+            self.conn.commit()
+        except Exception:
+            self.conn.rollback()
+            raise
+
+    def _merge(self, canonical_id, merged_id, actor, reason):
         canonical_id, merged_id = self.canonical_id(canonical_id), self.canonical_id(merged_id)
         if canonical_id == merged_id:
             raise ValueError("Cannot merge an entity into itself")
-        if self.get(canonical_id)["ontology_class"] != self.get(merged_id)["ontology_class"]:
+        canonical, merged = self.get(canonical_id), self.get(merged_id)
+        if canonical["ontology_class"] != merged["ontology_class"]:
             raise ValueError("Cannot merge different ontology classes")
+        if any(canonical[k] != merged[k] for k in ("collection", "zones", "classification")):
+            raise ValueError("Cannot merge entities with different scopes")
         with self.conn:
             aliases = [r[0] for r in self.conn.execute("SELECT alias FROM entity_aliases WHERE entity_id=?", (merged_id,))]
             for alias in aliases:
                 self._alias(canonical_id, alias)
             self.conn.execute("DELETE FROM entity_aliases WHERE entity_id=?", (merged_id,))
             self.conn.execute("UPDATE entity_registry SET redirect=? WHERE id=?", (canonical_id, merged_id))
-            self._event("merge", canonical_id, merged_id, {"aliases": aliases})
+            self._event("merge", canonical_id, merged_id, {"aliases": aliases, "actor": actor, "reason": reason})
 
-    def split(self, entity_id: str, name: str, aliases: list[str], *, provenance: dict | None = None, new_id: str | None = None) -> str:
+    def split(self, entity_id: str, name: str, aliases: list[str], *, provenance: dict | None = None, new_id: str | None = None, actor: str, reason: str) -> str:
+        self._check_actor(actor, reason)
         entity_id = self.canonical_id(entity_id)
         original = self.get(entity_id)
         keys = {normalize_name(x) for x in aliases}
@@ -115,14 +152,20 @@ class EntityRegistry:
             raise ValueError("Cannot migrate the original primary name")
         new_id = new_id or str(uuid4())
         with self.conn:
-            self.conn.execute("INSERT INTO entity_registry VALUES (?, ?, ?, ?, NULL)", (new_id, name, original["ontology_class"], json.dumps(provenance or {}, sort_keys=True)))
+            existing = self.conn.execute("SELECT redirect FROM entity_registry WHERE id=?", (new_id,)).fetchone()
+            if existing:
+                if self.canonical_id(new_id) != entity_id or not existing[0]:
+                    raise ValueError("Split ID is not merged into this entity")
+                self.conn.execute("UPDATE entity_registry SET redirect=NULL WHERE id=?", (new_id,))
+            else:
+                self.conn.execute("INSERT INTO entity_registry (id,name,ontology_class,provenance,redirect,collection,zones,classification) VALUES (?, ?, ?, ?, NULL, ?, ?, ?)", (new_id, name, original["ontology_class"], json.dumps(provenance or {}, sort_keys=True), original["collection"], original["zones"], original["classification"]))
             moved = []
             for key in sorted(keys):
                 row = self.conn.execute("SELECT alias FROM entity_aliases WHERE entity_id=? AND lookup_key=?", (entity_id, key)).fetchone()
                 moved.append(row[0])
                 self.conn.execute("DELETE FROM entity_aliases WHERE entity_id=? AND lookup_key=?", (entity_id, key))
                 self._alias(new_id, row[0])
-            self._event("split", entity_id, new_id, {"aliases": moved, "provenance": provenance or {}})
+            self._event("split", entity_id, new_id, {"aliases": moved, "provenance": provenance or {}, "actor": actor, "reason": reason})
         return new_id
 
     def history(self, entity_id: str) -> list[dict]:

@@ -49,6 +49,7 @@ class OntologyPack:
     entity_types: list[EntityType]
     relations: list[RelationType] = field(default_factory=list)
     shapes: list[ShaclShape] = field(default_factory=list)
+    version: str | None = None
 
 
 @dataclass
@@ -79,6 +80,7 @@ def _pack(data: Any) -> OntologyPack:
     try:
         pack = OntologyPack(
             name=data["name"],
+            version=data.get("version"),
             entity_types=[EntityType(**x) if isinstance(x, dict) else EntityType(x) for x in data["entity_types"]],
             relations=[RelationType(**x) for x in data.get("relations", [])],
             shapes=[ShaclShape(shape_id=x["shape_id"], target_class=x["target_class"], properties=[PropertyShape(**p) for p in x.get("properties", [])], classification_floor=x.get("classification_floor", "public")) for x in data.get("shapes", [])],
@@ -104,6 +106,8 @@ def _pack(data: Any) -> OntologyPack:
             for prop in shape.properties:
                 if not prop.path or prop.datatype not in (None, "string", "integer", "number", "boolean") or not isinstance(prop.min_count, int) or prop.min_count < 0 or (prop.max_count is not None and (not isinstance(prop.max_count, int) or prop.max_count < max(prop.min_count, int(prop.required)))):
                     raise ValueError("Invalid property shape")
+                if prop.allowed_values is not None and not isinstance(prop.allowed_values, (list, tuple, set)):
+                    raise ValueError("allowed_values must be a collection")
                 if prop.pattern is not None:
                     re.compile(prop.pattern)
         return pack
@@ -117,13 +121,20 @@ _REGISTRY: dict[str, Any] = {"kognita-pwm-ontology": _BUILTIN}
 
 def register_ontology_pack(pack: Any) -> OntologyPack:
     result = load_ontology_pack(pack)
+    if result.name in _REGISTRY:
+        raise ValueError("Ontology pack already registered")
     _REGISTRY[result.name] = asdict(result)
     return result
 
 
 def load_ontology_pack(source: Any = "kognita-pwm-ontology") -> OntologyPack:
     if isinstance(source, (str, Path)):
+        if isinstance(source, str) and source in _REGISTRY:
+            return _pack(_REGISTRY[source])
         path = Path(source)
+        explicit_path = isinstance(source, Path) or "/" in source or "\\" in source
+        if not explicit_path:
+            path = Path("/__kognos_no_such_path__")
         if path.is_dir():
             path = path / "ontology.json"
         if path.is_file():
@@ -150,7 +161,7 @@ def validate_entity(entity: dict[str, Any], pack: OntologyPack | Any, *, note_id
     eid = entity.get("id")
     cls = entity.get("ontology_class")
     types = {x.name: x for x in pack.entity_types}
-    if cls not in types:
+    if not isinstance(cls, str) or cls not in types:
         report.add("ontology", "ontology_class", f"Unknown ontology class: {cls}", eid, note_id)
         return report
     classification = entity.get("classification")
@@ -164,6 +175,9 @@ def validate_entity(entity: dict[str, Any], pack: OntologyPack | Any, *, note_id
     if not isinstance(props, dict):
         report.add("ontology", "properties", "Properties must be an object", eid, note_id)
         return report
+    declared = {p.path for shape in pack.shapes if shape.target_class == cls for p in shape.properties}
+    for key in props.keys() - declared:
+        report.add("ontology", key, "Undeclared property", eid, note_id)
     datatypes = {"string": lambda x: isinstance(x, str), "integer": lambda x: isinstance(x, int) and not isinstance(x, bool), "number": lambda x: isinstance(x, (int, float)) and not isinstance(x, bool), "boolean": lambda x: isinstance(x, bool)}
     for shape in pack.shapes:
         if shape.target_class != cls:
@@ -186,11 +200,14 @@ def validate_entity(entity: dict[str, Any], pack: OntologyPack | Any, *, note_id
 def validate_relation(relation: dict[str, Any], entities: dict[str, dict[str, Any]], pack: OntologyPack | Any, *, note_id: str | None = None) -> ValidationReport:
     pack = load_ontology_pack(pack)
     report = ValidationReport()
-    name, source, target = relation.get("type"), entities.get(relation.get("source")), entities.get(relation.get("target"))
+    name = relation.get("type")
+    source_id, target_id = relation.get("source"), relation.get("target")
+    source = entities.get(source_id) if isinstance(source_id, str) else None
+    target = entities.get(target_id) if isinstance(target_id, str) else None
     definition = next((r for r in pack.relations if r.name == name), None)
     if not definition:
         report.add("ontology", "relation.type", f"Unknown relation: {name}", note_id=note_id)
-    elif not source or not target or source.get("ontology_class") not in {x.name for x in pack.entity_types} or target.get("ontology_class") not in {x.name for x in pack.entity_types} or (definition.source_classes and source.get("ontology_class") not in definition.source_classes) or (definition.target_classes and target.get("ontology_class") not in definition.target_classes):
+    elif not source or not target or source.get("ontology_class") not in [x.name for x in pack.entity_types] or target.get("ontology_class") not in [x.name for x in pack.entity_types] or (definition.source_classes and source.get("ontology_class") not in definition.source_classes) or (definition.target_classes and target.get("ontology_class") not in definition.target_classes):
         report.add(name, "relation.target", "Invalid relation source or target class", note_id=note_id)
     return report
 
