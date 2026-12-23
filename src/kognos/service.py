@@ -53,7 +53,8 @@ def _ranges(values):
     if not values:
         return []
     pairs = _pack_ranges(values)
-    if len(pairs) <= 32:
+    # Check the span first: a small cursor can name ids that are billions apart.
+    if len(pairs) <= 32 or max(values) - min(values) >= 8 * _MAX_BITMAP_BYTES:
         return pairs
     bitmap = _pack_bitmap(values, min(values) - 1)
     if len(json.dumps(bitmap, separators=(",", ":"))) < len(json.dumps(pairs, separators=(",", ":"))):
@@ -88,6 +89,13 @@ def _validate_ranges(ranges, after):
 @lru_cache(maxsize=64)
 def _decode_bits(bits):
     return base64.urlsafe_b64decode(bits.encode())
+
+
+def _feed_signal(signal):
+    # The feed announces a playbook; get_playbook serves its text under the current vault scope.
+    if signal.get("event_type") == "playbook_workflow" and isinstance(signal.get("payload"), dict):
+        return {**signal, "payload": {k: v for k, v in signal["payload"].items() if k != "body"}}
+    return signal
 
 
 def _copy_ranges(ranges):
@@ -493,7 +501,7 @@ class FirmBrainService:
                 if future:
                     deferred.add(sid)
                 else:
-                    visible.append(signal)
+                    visible.append(_feed_signal(signal))
                     deferred.discard(sid)
                 scopes[key] = [max(after, sid), ranges_for_scope]
             for key, deferred in deferred_by_scope.items():
@@ -542,7 +550,7 @@ class FirmBrainService:
                 if len(visible) == limit:
                     has_more = True
                     break
-                visible.append(signal)
+                visible.append(_feed_signal(signal))
                 deferred.discard(sid)
             else:
                 deferred.add(sid)
@@ -666,6 +674,7 @@ class FirmBrainService:
             item.update(deprecation_reason=reason, deprecation_decision_id=decision["decision_id"], deprecation_evidence_id=decision["evidence_id"])
         item["status"] = target
         if target == "deprecated":
+            item.pop("body", None)
             self._close_published_playbook(caller, item, reason)
         return self._save_playbook(caller, item)
 
@@ -726,6 +735,14 @@ class FirmBrainService:
                 item = {**item, "status": "deprecated"}
             if item["status"] == "published" and citation.get("note_id") and not any(row["note_id"] == citation["note_id"] for row in self.index.filter_catalog(self._filter(caller, approval_statuses=["approved"]), limit=2**31-1)):
                 continue
+            if citation.get("note_id"):
+                # The vault is canonical: serve its current sections, not the text stored at publication.
+                note = self.index.get_note(citation["note_id"])
+                if (not note or note["collection"] not in caller.collections or not set(note["zones"]).intersection(caller.zones)
+                        or not classification_at_most(note["classification"], caller.max_classification) or note["approval_status"] != "approved"):
+                    continue
+                item = {**item, "body": self._render(self._sections(note["note_id"], caller)), "content_hash": note["content_hash"],
+                        "citation": {**citation, "content_hash": note["content_hash"]}}
             if item["status"] == "published" or item["status"] == "draft" and include_draft and caller.allow_drafts or item["status"] == "deprecated" and include_deprecated:
                 items.append(item)
         try:

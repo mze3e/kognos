@@ -73,6 +73,11 @@ class PostgresAgeIndexBackend:
             self.conn.execute('SET search_path = public, ag_catalog')
         return self.conn.execute(sql, params)
 
+    def _begin(self):
+        # On autocommit, open the transaction that the caller's _commit() or rollback() closes.
+        if getattr(self.conn, "autocommit", False) and self.conn.info.transaction_status == 0:
+            self._execute("BEGIN")
+
     def _commit(self):
         self.conn.commit()
 
@@ -104,8 +109,9 @@ class PostgresAgeIndexBackend:
         columns = {r[0] for r in self._execute("SELECT attname FROM pg_attribute WHERE attrelid = to_regclass('public.kognos_note_events') AND attnum > 0 AND NOT attisdropped").fetchall()}
         if "scope" not in columns:
             self._execute("ALTER TABLE kognos_note_events ADD COLUMN IF NOT EXISTS scope text")
-            self._execute("ALTER TABLE kognos_note_events DROP CONSTRAINT IF EXISTS kognos_note_events_pkey")
         indexes = {r[0] for r in self._execute("SELECT indexname FROM pg_indexes WHERE schemaname = 'public' AND tablename = 'kognos_note_events'").fetchall()}
+        if "kognos_note_events_pkey" in indexes:  # Separate check: an earlier upgrade may have stopped half way.
+            self._execute("ALTER TABLE kognos_note_events DROP CONSTRAINT IF EXISTS kognos_note_events_pkey")
         for name, cols, kind in (("kognos_note_events_sequence", "graph_name, seq", "UNIQUE "), ("kognos_note_events_key", "graph_name, note_id, field", "")):
             if name not in indexes:
                 self._execute(f"CREATE {kind}INDEX IF NOT EXISTS {name} ON kognos_note_events ({cols})")
@@ -159,6 +165,7 @@ class PostgresAgeIndexBackend:
 
     def index_note(self, note, vectors=None, *, embedding=None, model_signature=None):
         try:
+            self._begin()
             self._index_note(note, vectors, embedding=embedding, model_signature=model_signature)
             self._commit()
         except Exception:
@@ -218,6 +225,7 @@ class PostgresAgeIndexBackend:
 
     def remove_note(self, note_id):
         try:
+            self._begin()
             result = self._remove_note(note_id)
             self._commit()
             return result
@@ -349,6 +357,7 @@ class PostgresAgeIndexBackend:
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
         notes = [load_note(path, root) for path in vault_paths(root)]
+        self._begin()
         for table in ('kognos_vectors','kognos_edges','kognos_sections','kognos_notes','kognos_meta','kognos_end_records'):
             self._execute(f'DELETE FROM {table} WHERE graph_name = %s', (self.graph_name,))
         self._cypher('MATCH (n:Note) DETACH DELETE n RETURN count(*)')
@@ -385,9 +394,7 @@ class PostgresAgeIndexBackend:
 
     def _lock_feed(self):
         # Serialize id assignment and commit order, so a cursor never passes an uncommitted id.
-        if getattr(self.conn, "autocommit", False):
-            # Otherwise the lock ends with its own statement; the caller's _commit() closes this.
-            self._execute("BEGIN")
+        self._begin()  # Otherwise, on autocommit, the lock ends with its own statement.
         self._execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.graph_name + ':note_events',))
 
     def _record_note_events(self, note):
@@ -502,6 +509,7 @@ class PostgresAgeIndexBackend:
 
     def record_end_record(self, event, replacement=None):
         try:
+            self._begin()
             self._execute("INSERT INTO kognos_end_records (graph_name,note_id,event_json) VALUES (%s,%s,%s)", (self.graph_name,event['note_id'],json.dumps(event)))
             if replacement is not None:
                 self.validate_embedding_provider()
@@ -537,6 +545,7 @@ class PostgresAgeIndexBackend:
             ledger_conflict = True
         start = time.perf_counter()
         try:
+            self._begin()  # Before the first row write, so the feed lock never precedes it.
             meta = dict(self._execute("SELECT key,value FROM kognos_meta WHERE graph_name = %s", (self.graph_name,)).fetchall())
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
