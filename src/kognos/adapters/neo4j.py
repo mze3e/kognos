@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
 import time
 from collections import deque
@@ -11,7 +12,7 @@ from pathlib import Path
 from typing import Any
 
 from ..models import CLASSIFICATIONS, CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, vault_paths
+from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records
 
 
 # All values, including authorization parameters, are supplied separately to Cypher.
@@ -20,13 +21,25 @@ AND ($zones IS NULL OR any(z IN n.zones WHERE z IN $zones))
 AND n.classification IN $classifications AND n.approval_status IN $statuses
 AND ($owner IS NULL OR n.owner = $owner)
 AND ($ontology_class IS NULL OR n.ontology_class = $ontology_class)
-AND (n.valid_from IS NULL OR datetime(n.valid_from) <= datetime($valid))
-AND (n.valid_to IS NULL OR datetime($valid) < datetime(n.valid_to))
-AND (n.recorded_at IS NULL OR datetime(n.recorded_at) <= datetime($recorded))
-AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(n.recorded_until))"""
+AND (n.valid_from IS NULL OR datetime(replace(n.valid_from, ' ', 'T')) <= datetime($valid))
+AND (n.valid_to IS NULL OR datetime($valid) < datetime(replace(n.valid_to, ' ', 'T')))
+AND (n.recorded_at IS NULL OR datetime(replace(n.recorded_at, ' ', 'T')) <= datetime($recorded))
+AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(replace(n.recorded_until, ' ', 'T')))
+AND (n.run_id IS NULL OR n.run_id = '' OR n.expires_at IS NOT NULL OR (n.source_ref IS NOT NULL AND n.source_ref <> '') OR (n.verifier IS NOT NULL AND n.verifier <> '') OR (n.knowledge_lead_approval IS NOT NULL AND n.knowledge_lead_approval <> ''))
+AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_id}) WHERE datetime($recorded) >= datetime(c.recorded_until) AND datetime($valid) >= datetime(c.valid_to) }"""
 
 
 class Neo4jIndexBackend:
+    @staticmethod
+    def _unexpired(note):
+        expiry = note.get('expires_at')
+        if not expiry:
+            return True
+        try:
+            return _instant(str(expiry).replace(' ', 'T')) > datetime.now(timezone.utc)
+        except (ValueError, TypeError, OverflowError):
+            return False
+
     def __init__(self, uri: str | None = None, auth: tuple[str, str] | None = None,
                  database: str | None = None, driver: Any | None = None,
                  embedder: Any | None = None, index_id: str = "kognos_default"):
@@ -44,6 +57,7 @@ class Neo4jIndexBackend:
         self.database = database
         self.embedding_provider = embedder
         self.remote_max_classification = None
+        self._ledger_error = None
 
     def _run(self, query, params=None):
         params = {**(params or {}), 'index_id': self.index_id}
@@ -55,20 +69,29 @@ class Neo4jIndexBackend:
         self._run('CREATE CONSTRAINT kognos_note_identity IF NOT EXISTS FOR (n:KognosNote) REQUIRE (n.index_id, n.note_id) IS UNIQUE')
         self._run('CREATE CONSTRAINT kognos_section_identity IF NOT EXISTS FOR (s:KognosSection) REQUIRE (s.index_id, s.note_id, s.anchor) IS UNIQUE')
         self._run('CREATE CONSTRAINT kognos_meta_identity IF NOT EXISTS FOR (m:KognosMeta) REQUIRE (m.index_id, m.key) IS UNIQUE')
+        self._run('DROP CONSTRAINT kognos_note_event_identity IF EXISTS')
+        self._run('CREATE INDEX kognos_note_event_key IF NOT EXISTS FOR (e:KognosNoteEvent) ON (e.index_id, e.note_id, e.field)')
 
     def _transaction(self, action):
-        with self.driver.session(database=self.database) as session:
-            tx = session.begin_transaction()
-            self._tx = tx
-            try:
-                result = action()
-                tx.commit()
-                return result
-            except Exception:
-                tx.rollback()
-                raise
-            finally:
-                self._tx = None
+        for attempt in range(8):
+            with self.driver.session(database=self.database) as session:
+                tx = session.begin_transaction()
+                self._tx = tx
+                try:
+                    result = action()
+                    tx.commit()
+                    return result
+                except Exception as exc:
+                    try:
+                        tx.rollback()
+                    except Exception:
+                        pass  # The driver can raise here after a failed query; keep the original error.
+                    retryable = getattr(exc, 'is_retryable', None)
+                    if attempt == 7 or not (callable(retryable) and retryable()):
+                        raise
+                finally:
+                    self._tx = None
+            time.sleep(random.uniform(0, 0.05 * 2 ** attempt))
 
     @staticmethod
     def _vector(vector, dimensions=None):
@@ -94,6 +117,8 @@ class Neo4jIndexBackend:
             raise ValueError('Stored vectors require the matching embedding provider and dimensions')
 
     def index_note(self, note, vectors=None, *, embedding=None, model_signature=None):
+        if self._tx is None:
+            return self._transaction(lambda: self.index_note(note, vectors, embedding=embedding, model_signature=model_signature))
         if embedding is not None:
             if vectors is not None: raise ValueError('Specify one vector input')
             vectors = embedding
@@ -122,6 +147,14 @@ class Neo4jIndexBackend:
         props = {k: getattr(f, k) for k in fields}
         for key in ('valid_from', 'valid_to', 'recorded_at', 'recorded_until', 'retention_date', 'published_at'):
             if props[key]: props[key] = _instant(props[key]).isoformat()
+        if f.extra.get('expires_at'):
+            props['expires_at'] = _instant(f.extra['expires_at']).isoformat()
+        if f.extra.get('run_id'):
+            props['run_id'] = f.extra['run_id']
+        if f.extra.get('verifier'):
+            props['verifier'] = f.extra['verifier']
+        if f.extra.get('knowledge_lead_approval'):
+            props['knowledge_lead_approval'] = f.extra['knowledge_lead_approval']
         props.update(index_id=self.index_id, note_id=note.note_id, path=str(note.path), title=f.title or note.note_id,
                      content_hash=note.content_hash, body=note.body, raw_text=note.raw_text, indexed=True)
         sections = [dict(index_id=self.index_id, position=i, note_id=note.note_id, anchor=s.anchor, heading=s.heading, level=s.level,
@@ -143,6 +176,8 @@ WITH n
 CALL { WITH n UNWIND $sections AS section MERGE (s:KognosSection {index_id: $index_id, note_id: section.note_id, anchor: section.anchor}) SET s = section MERGE (n)-[:HAS_SECTION]->(s) RETURN count(*) AS section_count }
 CALL { WITH n UNWIND $edges AS edge MERGE (target:KognosNote {index_id: $index_id, note_id: edge.target}) MERGE (n)-[e:LINKS_TO {link_type: edge.link_type, anchor: edge.anchor}]->(target) SET e.classification = edge.classification RETURN count(*) AS edge_count }
 RETURN n.note_id AS note_id''', dict(note_id=note.note_id, props=props, sections=sections, edges=edge_data))
+        if f.ontology_class == 'Signal':
+            self._record_note_events(self.get_note(note.note_id))
 
     def remove_note(self, note_id):
         rows = self._run('''MATCH (n:KognosNote {index_id: $index_id, note_id: $note_id})
@@ -170,7 +205,10 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
         p = self._params(filters)
         if p['collections'] == [] or p['zones'] == [] or limit <= 0: return []
         p['limit'] = limit
-        rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note ORDER BY n.note_id LIMIT $limit', p)
+        rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note, n.expires_at AS expires_at ORDER BY n.note_id', p)
+        # Neo4j 5.26 can return true for expires_at inside properties(n) after an IS NOT NULL test.
+        rows = [{'note': {**r['note'], 'expires_at': r.get('expires_at')} if r.get('expires_at') else r['note']} for r in rows]
+        rows = [row for row in rows if self._unexpired(row['note'])][:limit]
         defaults = dict.fromkeys(('valid_from', 'valid_to', 'recorded_at', 'recorded_until',
                                   'retention_date', 'source_ref', 'supersedes', 'content_hash',
                                   'playbook_key', 'version', 'published_at', 'owner',
@@ -183,8 +221,8 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
         p.update(terms=re.findall(r'\w+', query.lower()), limit=limit)
         rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[:HAS_SECTION]->(s:KognosSection {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
 AND s.classification IN $classifications AND any(term IN $terms WHERE toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')) CONTAINS term)
-RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, reduce(score = 0, term IN $terms | score + size(split(toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')), term)) - 1) * 1.0 AS score ORDER BY score DESC, note_id, anchor LIMIT $limit''', p)
-        return [SearchHit(**r) for r in rows]
+RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, n.expires_at AS expires_at, reduce(score = 0, term IN $terms | score + size(split(toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')), term)) - 1) * 1.0 AS score ORDER BY score DESC, note_id, anchor''', p)
+        return [SearchHit(**{k: v for k, v in r.items() if k != 'expires_at'}) for r in rows if self._unexpired(r)][:limit]
 
     def search_vector(self, vector, filters=None, limit=10, min_score=0.0, model_signature=None):
         if not math.isfinite(min_score): raise ValueError('Invalid minimum score')
@@ -201,8 +239,8 @@ WITH n, s, reduce(dot = 0.0, i IN range(0, size($vector)-1) | dot + $vector[i] *
 reduce(a = 0.0, x IN $vector | a + x*x) AS qnorm, reduce(a = 0.0, x IN s.embedding | a + x*x) AS snorm
 WHERE qnorm > 0 AND snorm > 0
 WITH n, s, dot / sqrt(qnorm * snorm) AS score WHERE score > 0 AND score >= $min_score
-RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, score ORDER BY score DESC, note_id, anchor LIMIT $limit''', p)
-        return [SearchHit(**r) for r in rows]
+RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, n.expires_at AS expires_at, score ORDER BY score DESC, note_id, anchor''', p)
+        return [SearchHit(**{k: v for k, v in r.items() if k != 'expires_at'}) for r in rows if self._unexpired(r)][:limit]
 
     def neighbours(self, note_id, max_hops=1, depth=None, filters=None, direction='out', link_types=None, relation=None):
         if relation is not None:
@@ -219,10 +257,12 @@ RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS titl
         rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[e:LINKS_TO]->(m:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
 AND e.classification IN $classifications AND ($link_types IS NULL OR e.link_type IN $link_types)
 WITH n, e, m MATCH (n2:KognosNote {index_id: $index_id}) WHERE n2 = m AND n2.indexed = true AND ''' + _SCOPE.replace('n.', 'n2.') + '''
-RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge ORDER BY n.note_id, n2.note_id, e.link_type, e.anchor''', p)
+RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge, n.expires_at AS source_expiry, n2.expires_at AS target_expiry ORDER BY n.note_id, n2.note_id, e.link_type, e.anchor''', p)
         arcs = {}
         for row in rows:
             source, target, edge = row['source'], row['target'], row['edge']
+            if not self._unexpired({'expires_at': row.get('source_expiry') or source.get('expires_at')}) or not self._unexpired({'expires_at': row.get('target_expiry') or target.get('expires_at')}):
+                continue
             e = dict(source_id=source['note_id'], target_id=target['note_id'], relation=edge['link_type'], classification=edge['classification'], anchor=edge['anchor'])
             if direction in ('out', 'both'): arcs.setdefault(source['note_id'], []).append((target['note_id'], e, source))
             if direction in ('in', 'both'): arcs.setdefault(target['note_id'], []).append((source['note_id'], e, source))
@@ -244,13 +284,26 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge 
         return result
 
     def rebuild_from_vault(self, vault_path):
+        try:
+            return self._rebuild_from_vault(vault_path)
+        except Exception as exc:
+            self._ledger_error = str(exc)
+            self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
+            raise
+
+    def _rebuild_from_vault(self, vault_path):
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
+        records = self._validated_ledger(root, accept_vault=True)
         notes = [load_note(path, root) for path in vault_paths(root)]
         def rebuild():
             self._run('MATCH (s:KognosSection {index_id: $index_id}) DETACH DELETE s')
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
             for note in notes: self.index_note(note)
+            self.sync_end_records(records)
+            for event in records:
+                self._emit_closure_signal(event)
+            self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'vault_root', 'value': str(root)})
             return len(notes)
         return self._transaction(rebuild)
 
@@ -274,15 +327,48 @@ RETURN note_count, section_count, edge_count, vector_count''')
         rows = self._run('MATCH (s:KognosSection {index_id: $index_id, note_id: $note_id}) WHERE $anchor IS NULL OR s.anchor = $anchor RETURN properties(s) AS item ORDER BY s.position', {'note_id': note_id, 'anchor': anchor})
         return [dict(r['item']) for r in rows]
 
+    def sync_note_events(self):
+        for note in self.list_signal_notes():
+            self._record_note_events(note)
+
+    def _record_note_events(self, note):
+        from kognos.vault import current_note_events
+        scope = json.dumps([note.get('collection'), sorted(note.get('zones') or []), note.get('classification'), note.get('approval_status')], separators=(',', ':'))
+        events = [{**event, 'timestamp': _instant(event['timestamp']).isoformat(), 'scope': scope} for event in current_note_events([note], include_future=True)]
+        if not events:
+            return
+        # The metadata write locks the sequence for the whole transaction.
+        self._run('''MERGE (m:KognosMeta {index_id: $index_id, key: 'note_event_seq'})
+SET m.value = coalesce(toInteger(m.value), 0)
+WITH m UNWIND $events AS event
+OPTIONAL MATCH (old:KognosNoteEvent {index_id: $index_id, note_id: event.note_id, field: event.field, timestamp: event.timestamp})
+WITH m, event, old ORDER BY old.seq DESC
+WITH m, event, head(collect(old)) AS prior
+FOREACH (_ IN CASE WHEN prior IS NOT NULL AND prior.scope IS NULL THEN [1] ELSE [] END | SET prior.scope = event.scope)
+FOREACH (_ IN CASE WHEN prior IS NULL OR prior.scope <> event.scope THEN [1] ELSE [] END |
+  SET m.value = m.value + 1
+  CREATE (:KognosNoteEvent {index_id: $index_id, note_id: event.note_id, field: event.field, timestamp: event.timestamp, scope: event.scope, seq: m.value}))
+RETURN count(event) AS count''', {'events': events})
+
+    def list_note_events(self, after=0):
+        return self._run('MATCH (e:KognosNoteEvent {index_id: $index_id}) WHERE e.seq > $after RETURN e.seq AS seq, e.note_id AS note_id, e.field AS field, e.timestamp AS timestamp, e.scope AS scope ORDER BY e.seq', {'after': after})
+
     def list_signal_notes(self):
         rows = self._run("MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND n.ontology_class = 'Signal' RETURN properties(n) AS item ORDER BY n.note_id")
         return [self._note_defaults(r['item']) for r in rows]
 
     def list_signals(self, after_id=0, limit=50):
         rows = self._run('MATCH (s:KognosSignal {index_id: $index_id}) WHERE s.id > $after_id RETURN properties(s) AS item ORDER BY s.id LIMIT $limit', {'after_id': after_id, 'limit': limit})
-        return [{**r['item'], 'payload': json.loads(r['item']['payload'])} for r in rows]
+        from kognos.signals import unpack_signal
+        return [unpack_signal({**r['item'], 'payload': json.loads(r['item']['payload'])}) for r in rows]
+
+    def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
+        from kognos.signals import emit_signal
+        return emit_signal(self, caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     def record_signal(self, event_type, payload):
+        from kognos.signals import assert_recordable_signal
+        assert_recordable_signal(event_type, payload)
         rows = self._run('''MERGE (m:KognosMeta {index_id: $index_id, key: 'signal_sequence'})
 ON CREATE SET m.value = 0 SET m.value = m.value + 1
 CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_type, payload: $payload, created_at: $created_at}) RETURN s.id AS id''', {'event_type': event_type, 'payload': json.dumps(payload), 'created_at': datetime.now(timezone.utc).isoformat()})
@@ -294,6 +380,68 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         self._run('CREATE (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id, kind: $kind, payload: $payload, submitted_by: $submitted_by, status: $status, created_at: $created_at}) RETURN p.proposal_id AS id', {**item, 'payload': json.dumps(payload)})
         return item
 
+    def _validated_ledger(self, root, *, accept_vault=False):
+        try:
+            records = read_end_records(root)
+            if not accept_vault:
+                for event in records:
+                    existing = self.get_end_record(event['note_id'])
+                    if existing and existing != event:
+                        from kognos.vault import read_end_record_history
+                        if existing not in read_end_record_history(root).get(event['note_id'], []):
+                            raise ValueError('Conflicting end records')
+        except Exception as exc:
+            self._ledger_error = str(exc)
+            self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
+            raise ValueError('Invalid closure ledger') from exc
+        self._ledger_error = None
+        self._run('MATCH (m:KognosMeta {index_id: $index_id, key: $key}) DELETE m', {'key': 'ledger_error'})
+        return records
+
+    def get_vault_root(self):
+        rows = self._run('MATCH (m:KognosMeta {index_id: $index_id, key: $key}) RETURN m.value AS value', {'key': 'vault_root'})
+        return rows[0]['value'] if rows else None
+
+    def mark_proposal_applied(self, proposal_id):
+        row = self.get_proposal(proposal_id)
+        if not row:
+            raise ValueError('Proposal unavailable')
+        payload = {**row['payload'], '_applied': True}
+        self._run('MATCH (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id}) SET p.payload = $payload', {'proposal_id': proposal_id, 'payload': json.dumps(payload)})
+
+    def get_proposal(self, proposal_id):
+        rows = self._run('MATCH (p:KognosProposal {index_id: $index_id, proposal_id: $proposal_id}) RETURN properties(p) AS item', {'proposal_id': proposal_id})
+        if not rows: return None
+        item = dict(rows[0]['item'])
+        item['payload'] = json.loads(item['payload'])
+        return item
+
+    def replace_end_record(self, event):
+        stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
+        self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) SET e.valid_to = $valid_to, e.recorded_until = $recorded_until, e.event_json = $event_json', {**stored, 'event_json': json.dumps(event)})
+
+    def get_end_record(self, note_id):
+        rows = self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) RETURN e.event_json AS event_json', {'note_id': note_id})
+        return json.loads(rows[0]['event_json']) if rows else None
+
+    def sync_end_records(self, records):
+        self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) DELETE e')
+        for event in records:
+            stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
+            self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**stored, 'event_json': json.dumps(event)})
+
+    def record_end_record(self, event, replacement=None):
+        def write():
+            if self.get_end_record(event['note_id']): raise ValueError('Note is already closed')
+            stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
+            self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**stored, 'event_json': json.dumps(event)})
+            if replacement is not None:
+                self.validate_embedding_provider()
+                self.index_note(replacement)
+            payload = {'_kognos_signal': {k:event[k] for k in ('collection','zones','classification','approval_status','occurred_at')}, 'data':event}
+            self.record_signal('superseded' if replacement else 'ended', payload)
+        return self._transaction(write)
+
     def stats(self):
         result = self.health()
         rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
@@ -301,19 +449,28 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         summary = json.loads(meta['last_sync_summary']) if meta.get('last_sync_summary') else None
         try: self.validate_embedding_provider()
         except ValueError: result['status'] = 'degraded'
-        if summary and summary.get('failed'): result['status'] = 'degraded'
+        if self._ledger_error or meta.get('ledger_error') or (summary and summary.get('failed')): result['status'] = 'degraded'
         result.update(fts5_available=False, backend_name='neo4j', last_indexed_at=meta.get('last_indexed_at'), last_sync_summary={k: len(v) if isinstance(v, list) else v for k, v in summary.items()} if summary else None)
         return result
 
     def sync_vault(self, vault_root):
         root = Path(vault_root).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
+        try:
+            records = self._validated_ledger(root)
+            ledger_conflict = False
+        except ValueError:
+            records = []
+            ledger_conflict = True
         start = time.perf_counter()
         def sync():
             rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
             meta = {r['key']: r['value'] for r in rows}
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
+            if not ledger_conflict:
+                known = {row['note_id'] for row in self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) RETURN e.note_id AS note_id')}
+                self.sync_end_records(records)
             rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true RETURN n.note_id AS note_id, n.content_hash AS content_hash')
             existing = {r['note_id']: r['content_hash'] for r in rows}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
@@ -321,15 +478,61 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             for note_id in sorted(existing.keys() - paths.keys()):
                 self.remove_note(note_id); summary['removed'] += 1
             for note_id, path in paths.items():
-                note = load_note(path, root)
-                if existing.get(note_id) == note.content_hash: summary['unchanged'] += 1
+                if ledger_conflict:
+                    try:
+                        note = load_note(path, root)
+                        changed = note_id in existing and existing.get(note_id) != note.content_hash
+                    except Exception:
+                        changed = note_id in existing
+                    if changed:
+                        self.remove_note(note_id)
+                        summary['removed'] += 1
+                    else:
+                        summary['unchanged'] += 1
+                    continue
+                try:
+                    note = load_note(path, root)
+                except Exception as exc:
+                    self.remove_note(note_id)
+                    summary['failed'].append({'path': path.relative_to(root).as_posix(), 'error': str(exc)})
+                    continue
+                if existing.get(note_id) == note.content_hash and meta.get('parser_version') == '6': summary['unchanged'] += 1
                 else:
                     self.index_note(note); summary['updated' if note_id in existing else 'added'] += 1
+            if not ledger_conflict:
+                from kognos.signals import closure_signals_by_note
+                closures = closure_signals_by_note(self.list_signals(0, 2**31-1)) if records else {}
+                for event in records:
+                    self._emit_closure_signal(event, closures)
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
-            for key, value in [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]:
+            meta_rows = [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]
+            if not ledger_conflict:
+                meta_rows.append(('parser_version', '6'))
+            for key, value in meta_rows:
                 self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': key, 'value': value})
+            self.sync_note_events()
             return summary
-        return self._transaction(sync)
+        summary = self._transaction(sync)
+        if ledger_conflict:
+            raise ValueError('Invalid closure ledger')
+        return summary
+
+    def _emit_closure_signal(self, event, closures=None):
+        from kognos.signals import closure_signals_by_note
+        note = self.get_note(event['note_id']) or {}
+        envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
+        if not envelope.get('occurred_at'):
+            envelope['occurred_at'] = event.get('recorded_until')
+        envelope['approval_status'] = envelope.get('approval_status') or 'approved'
+        payload = {'_kognos_signal': envelope, 'data': event}
+        if closures is None:
+            closures = closure_signals_by_note(self.list_signals(0, 2**31-1))
+        row = closures.get(event['note_id'])
+        if row:
+            if not row.get('collection') and envelope.get('collection'):
+                self._run('MATCH (s:KognosSignal {index_id: $index_id, id: $id}) SET s.payload = $payload', {'id': row['id'], 'payload': json.dumps(payload)})
+            return
+        self.record_signal('superseded' if event.get('superseding_note_id') else 'ended', payload)
 
     incremental_index = sync_vault
 

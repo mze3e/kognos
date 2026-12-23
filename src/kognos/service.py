@@ -6,6 +6,8 @@ The caller context must be supplied by a trusted Kognita integration.
 from __future__ import annotations
 
 import base64
+from bisect import bisect_right
+from functools import lru_cache
 import json
 import math
 import re
@@ -18,6 +20,100 @@ from typing import Any
 from .index import IndexBackend
 from .vault import _instant
 from .models import CallerContext, CatalogFilter, TruthMapEntry, classification_at_most
+from .writeback import decide, validate_tier, end_times
+
+
+_MAX_BITMAP_BYTES = 1 << 20  # 1 MiB decoded, far above any legitimate deferred window.
+
+
+def _pack_ranges(values):
+    result = []
+    for value in sorted(set(values)):
+        if result and value == result[-1][1] + 1:
+            result[-1][1] = value
+        else:
+            result.append([value, value])
+    return result
+
+
+def _pack_bitmap(values, lo):
+    hi = max(values)
+    bitmap = bytearray((hi - lo + 7) // 8)
+    for value in values:
+        idx = value - lo - 1
+        bitmap[idx // 8] |= 1 << (idx % 8)
+    return {"lo": lo, "bits": base64.urlsafe_b64encode(bytes(bitmap)).decode()}
+
+
+def _ranges(values):
+    """Encode a (possibly scattered) id set as whichever of range-pairs or a
+    bitmap serializes smaller, so a cursor stays bounded even when deferred
+    ids do not form long contiguous runs (e.g. alternating due/not-due)."""
+    values = set(values)
+    if not values:
+        return []
+    pairs = _pack_ranges(values)
+    # Check the span first: a small cursor can name ids that are billions apart.
+    if len(pairs) <= 32 or max(values) - min(values) >= 8 * _MAX_BITMAP_BYTES:
+        return pairs
+    bitmap = _pack_bitmap(values, min(values) - 1)
+    if len(json.dumps(bitmap, separators=(",", ":"))) < len(json.dumps(pairs, separators=(",", ":"))):
+        return bitmap
+    return pairs
+
+
+def _validate_ranges(ranges, after):
+    if isinstance(ranges, dict):
+        if (set(ranges) != {"lo", "bits"} or not isinstance(ranges["lo"], int) or isinstance(ranges["lo"], bool)
+                or ranges["lo"] < 0 or ranges["lo"] > after or not isinstance(ranges["bits"], str)):
+            raise ValueError("Invalid cursor")
+        try:
+            raw = base64.urlsafe_b64decode(ranges["bits"].encode())
+        except Exception as exc:
+            raise ValueError("Invalid cursor") from exc
+        if len(raw) > _MAX_BITMAP_BYTES:
+            raise ValueError("Invalid cursor")
+        return ranges
+    if not isinstance(ranges, list):
+        raise ValueError("Invalid cursor")
+    previous = 0
+    for pair in ranges:
+        if (not isinstance(pair, list) or len(pair) != 2 or
+                any(not isinstance(n, int) or isinstance(n, bool) for n in pair) or
+                pair[0] <= previous or pair[1] < pair[0] or pair[1] > after):
+            raise ValueError("Invalid cursor")
+        previous = pair[1]
+    return ranges
+
+
+@lru_cache(maxsize=64)
+def _decode_bits(bits):
+    return base64.urlsafe_b64decode(bits.encode())
+
+
+def _feed_signal(signal):
+    # The feed announces a playbook; get_playbook serves its text under the current vault scope.
+    if signal.get("event_type") == "playbook_workflow" and isinstance(signal.get("payload"), dict):
+        return {**signal, "payload": {k: v for k, v in signal["payload"].items() if k != "body"}}
+    return signal
+
+
+def _copy_ranges(ranges):
+    return dict(ranges) if isinstance(ranges, dict) else [pair[:] for pair in ranges]
+
+
+def _in_ranges(value, ranges):
+    if isinstance(ranges, dict):
+        idx = value - ranges["lo"] - 1
+        if idx < 0:
+            return False
+        byte_index, bit_index = divmod(idx, 8)
+        raw = _decode_bits(ranges["bits"])
+        if byte_index >= len(raw):
+            return False
+        return bool(raw[byte_index] & (1 << bit_index))
+    position = bisect_right(ranges, [value, float("inf")]) - 1
+    return position >= 0 and value <= ranges[position][1]
 
 
 class KognosError(Exception): pass
@@ -27,7 +123,8 @@ class ProposeLockedError(AccessDeniedError): pass
 
 
 class FirmBrainService:
-    def __init__(self, index: IndexBackend, *, truth_map: list[TruthMapEntry] | None = None, propose_locked: bool = False):
+    def __init__(self, index: IndexBackend, *, truth_map: list[TruthMapEntry] | None = None, propose_locked: bool = False, gate=None):
+        self.gate = gate
         self.index = index
         self.truth_map = truth_map
         self.propose_locked = propose_locked
@@ -98,14 +195,17 @@ class FirmBrainService:
                 result["graph_paths"] = neighbours
         return result
 
-    def get_playbook(self, caller: CallerContext, key: str) -> dict:
+    def _vault_playbook(self, caller: CallerContext, key: str, version: str | None = None) -> dict:
         f = self._filter(caller, approval_statuses=["approved"])
         records = self.index.filter_catalog(f, limit=2**31-1)
-        for r in records:
-            if r["playbook_key"] == key or (r["collection"] == "playbooks" and r["note_id"].split("/")[-1] == key):
-                sections = self._sections(r["note_id"], caller)
-                return {"key": key, "title": r["title"], "body": self._render(sections), "version": r["version"], "published_at": r["published_at"]}
-        raise NotFoundError("Playbook unavailable")
+        matches = [r for r in records if r.get("playbook_key") == key and (version is None or str(r["version"] or "") == str(version)) and (not r.get("published_at") or _instant(r["published_at"]) <= datetime.now(timezone.utc))]
+        if not matches:
+            raise NotFoundError("Playbook unavailable")
+        r = max(matches, key=lambda r: (_instant(r["published_at"] or "0001-01-01"), str(r["version"] or "")))
+        sections = self._sections(r["note_id"], caller)
+        from .vault import parse_front_matter
+        extra = parse_front_matter(r.get("raw_text") or "")[0]
+        return {"key": key, "title": r["title"], "body": self._render(sections), "version": r["version"], "published_at": r["published_at"], "approver": extra.get("approver"), "valid_to": r.get("valid_to"), "citation": {k: r.get(k) for k in ("note_id", "path", "content_hash", "source_ref")}}
 
     def resolve_source(self, caller: CallerContext, question_class: str) -> dict:
         try:
@@ -152,7 +252,7 @@ class FirmBrainService:
                     if pattern.search(line): matches.append({"note_id": r["note_id"], "path": r["path"], "anchor": s["anchor"], "classification": s["classification"], "line": number, "text": line, "content_hash": r["content_hash"]})
         return {"matches": matches}
 
-    def list_signals_since(self, caller: CallerContext, cursor: str | None = None, *, limit: int = 50) -> dict:
+    def _legacy_signals_since(self, caller: CallerContext, cursor: str | None = None, *, limit: int = 50) -> dict:
         if limit < 1: raise ValueError("Limit must be positive")
         f = self._filter(caller)
         # Signals include ended records, so catalog scope is checked at each event time.
@@ -161,7 +261,7 @@ class FirmBrainService:
             zones = r["zones"]
             if r["collection"] not in f.collections or not set(zones).intersection(f.zones): continue
             if not classification_at_most(r["classification"], f.max_classification): continue
-            if r["approval_status"] not in (["approved", "draft", "in_review"] if f.allow_drafts else ["approved"]): continue
+            if r["approval_status"] not in (["approved", "draft"] if f.allow_drafts else ["approved"]): continue
             now = datetime.now(timezone.utc)
             if r["recorded_at"] and _instant(r["recorded_at"]) > now: continue
             for field, kind in (("recorded_at", "new"), ("valid_to", "ended"), ("recorded_until", "ended")):
@@ -181,14 +281,677 @@ class FirmBrainService:
             next_cursor = base64.urlsafe_b64encode(json.dumps([last["timestamp"], last["note_id"], last["field"]]).encode()).decode()
         return {"signals": page, "cursor": next_cursor}
 
+    def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
+        return self.index.emit_signal(caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
+
+    @staticmethod
+    def _signal_visible(caller, signal, as_of):
+        try:
+            return (signal.get("collection") in caller.collections
+                    and bool(set(signal.get("zones") or []).intersection(caller.zones))
+                    and classification_at_most(signal.get("classification"), caller.max_classification)
+                    and (signal.get("approval_status") == "approved" or
+                         caller.allow_drafts and signal.get("approval_status") == "draft")
+                    and _instant(signal.get("occurred_at") or signal.get("created_at")) <= as_of)
+        except (ValueError, TypeError, KeyError, AttributeError):
+            return False
+
+    def list_signals_since(self, caller, cursor=None, *, limit=50, as_of=None):
+        self._filter(caller)
+        if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+            raise ValueError("Limit must be positive")
+        now = datetime.now(timezone.utc)
+        instant = min(_instant(as_of), now) if as_of else now
+        durable_only = isinstance(cursor, int) and not isinstance(cursor, bool) or isinstance(cursor, str) and (cursor.isdigit() or cursor.startswith(("signal:", "v2:")))
+        if durable_only:
+            return self._durable_signals_since(caller, cursor, limit=limit, instant=instant)
+        note_after = 0
+        durable_after = 0
+        pending = []
+        note_pending = []
+        note_ranges = []
+        pending_ranges = []
+        legacy_after = None
+        scopes = {}
+        note_scopes = {}
+        scoped = not cursor
+        if isinstance(cursor, str) and cursor.startswith("v7:"):
+            try:
+                state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
+                if not isinstance(state, dict) or set(state) - {"note_after", "durable_after", "pending", "note_pending", "note_ranges", "pending_ranges", "scopes", "note_scopes"}:
+                    raise ValueError
+                note_after = state.get("note_after") or 0
+                durable_after = state.get("durable_after") or 0
+                scoped = "scopes" in state
+                scopes = state.get("scopes", {})
+                note_scopes = state.get("note_scopes", {})
+                if not isinstance(note_scopes, dict):
+                    raise ValueError
+                if not isinstance(scopes, dict):
+                    raise ValueError
+                for key, value in list(scopes.items()) + list(note_scopes.items()):
+                    if not isinstance(key, str) or not isinstance(value, list) or len(value) != 2 or not isinstance(value[0], int) or isinstance(value[0], bool) or value[0] < 0:
+                        raise ValueError
+                    _validate_ranges(value[1], value[0])
+                    parts = json.loads(key)
+                    if not isinstance(parts, list) or len(parts) != 4:
+                        raise ValueError
+                pending = state.get("pending") or []
+                note_pending = state.get("note_pending") or []
+                note_ranges = _validate_ranges(state.get("note_ranges", []), note_after)
+                pending_ranges = _validate_ranges(state.get("pending_ranges", []), durable_after)
+                if any(not isinstance(value, int) or isinstance(value, bool) or value < 0 for value in (note_after, durable_after)):
+                    raise ValueError
+                if not isinstance(pending, list) or any(not isinstance(item, int) or isinstance(item, bool) or item <= 0 for item in pending):
+                    raise ValueError
+                if not isinstance(note_pending, list) or any(not isinstance(item, int) or isinstance(item, bool) or item <= 0 or item > note_after for item in note_pending):
+                    raise ValueError
+            except Exception as exc:
+                raise ValueError("Invalid cursor") from exc
+        elif isinstance(cursor, str) and cursor.startswith(("v3:", "v4:", "v5:", "v6:")):
+            raise ValueError("Invalid cursor")
+        elif isinstance(cursor, str) and cursor:
+            try:
+                legacy_after = tuple(json.loads(base64.urlsafe_b64decode(cursor.encode()).decode()))
+                if len(legacy_after) != 3 or not all(isinstance(part, str) for part in legacy_after):
+                    raise ValueError
+                _instant(legacy_after[0])
+            except Exception as exc:
+                raise ValueError("Invalid cursor") from exc
+        elif cursor not in (None, ""):
+            raise ValueError("Invalid cursor")
+
+        def sort_key(item):
+            stamp = item.get("timestamp") or item.get("occurred_at") or item.get("created_at") or ""
+            try:
+                stamp = _instant(stamp).isoformat()
+            except (ValueError, TypeError):
+                stamp = str(stamp)
+            return (stamp, str(item.get("note_id") or item.get("id") or ""), str(item.get("field") or item.get("event_type") or ""))
+
+        if hasattr(self.index, "list_note_events"):
+            stored = self.index.list_note_events(0)
+        else:
+            stored = getattr(self.index, "_memory_note_events", None)
+            if stored is None:
+                stored = []
+                self.index._memory_note_events = stored
+            known = {(event["note_id"], event["field"], event["timestamp"]) for event in stored}
+            from .vault import current_note_events
+            for event in current_note_events(self.index.list_signal_notes()):
+                key = (event["note_id"], event["field"], event["timestamp"])
+                if key not in known:
+                    stored.append({**event, "seq": len(stored) + 1})
+        def event_key(item):
+            return (item["note_id"], item["field"], _instant(item["timestamp"]))
+
+        visible_notes = {event_key(item): item for item in self._legacy_signals_since(caller, limit=2**31-1)["signals"]}
+        if legacy_after:
+            note_after = max((event["seq"] for event in stored), default=0)
+            position = (_instant(legacy_after[0]), *legacy_after[1:])
+            note_pending = [event["seq"] for event in stored if (_instant(event["timestamp"]), event["note_id"], event["field"]) > position or event_key(event) not in visible_notes]
+        legacy = []
+        deferred_notes = set(note_pending) | {event["seq"] for event in stored if _in_ranges(event["seq"], note_ranges)}
+        scan_notes = note_after
+        more_notes = False
+        # Cursors created before scoped watermarks keep their original semantics.
+        scoped_notes = scoped and (not cursor or "note_scopes" in state)
+        note_deferred = {}
+        for event in stored:
+            scope = event.get("scope")
+            key = scope or json.dumps([None, [], None, None], separators=(",", ":"))
+            if scoped_notes and scope:
+                collection, zones, classification, approval = json.loads(scope)
+                try:
+                    allowed = (collection in caller.collections and bool(set(zones).intersection(caller.zones))
+                               and classification_at_most(classification, caller.max_classification)
+                               and (approval == "approved" or caller.allow_drafts and approval == "draft"))
+                except (ValueError, TypeError):
+                    allowed = False
+                if not allowed:
+                    continue
+                scope_after, scope_ranges = note_scopes.get(key, [0, []])
+                if event["seq"] <= scope_after and not _in_ranges(event["seq"], scope_ranges):
+                    continue
+                if key not in note_deferred:
+                    note_deferred[key] = {e["seq"] for e in stored if _in_ranges(e["seq"], scope_ranges)}
+                deferred = note_deferred[key]
+            else:
+                if event["seq"] <= note_after and event["seq"] not in deferred_notes:
+                    continue
+                deferred = deferred_notes
+            item = visible_notes.get(event_key(event))
+            if scope:
+                collection, zones, classification, approval = json.loads(scope)
+                if not (collection in caller.collections and set(zones).intersection(caller.zones)
+                        and classification_at_most(classification, caller.max_classification)
+                        and (approval == "approved" or caller.allow_drafts and approval == "draft")):
+                    item = None
+            if item and (not as_of or _instant(item["timestamp"]) <= instant):
+                if len(legacy) == limit:
+                    more_notes = True
+                    break
+                legacy.append({**item, "seq": event["seq"]})
+                deferred.discard(event["seq"])
+            else:
+                deferred.add(event["seq"])
+            if scoped_notes and scope:
+                note_scopes[key] = [max(scope_after, event["seq"]), scope_ranges]
+            else:
+                scan_notes = max(scan_notes, event["seq"])
+        for key, deferred in note_deferred.items():
+            if key in note_scopes:
+                note_scopes[key] = [note_scopes[key][0], _ranges(deferred)]
+        note_take = min(len(legacy), limit)
+        page = legacy[:note_take]
+        note_after = scan_notes
+        durable_cursor = {"scopes": scopes} if scoped else {"after": durable_after, "pending": pending, "ranges": pending_ranges}
+        durable = self._durable_signals_since(caller, durable_cursor, limit=max(1, limit - note_take), instant=instant)
+        if note_take < limit:
+            page.extend(durable["signals"])
+        else:
+            durable = {"signals": [], "next_cursor": "", "has_more": bool(self._durable_signals_since(caller, durable_cursor, limit=1, instant=instant)["signals"])}
+        durable_state = {"after": durable_after, "pending": pending, "ranges": pending_ranges}
+        if durable.get("next_cursor", "").startswith("v2:"):
+            durable_state = json.loads(base64.urlsafe_b64decode(durable["next_cursor"][3:].encode()).decode())
+        state = {"note_after": note_after, "durable_after": durable_state.get("after", durable_after), "pending": durable_state.get("pending") or []}
+        if scoped:
+            state["scopes"] = durable_state.get("scopes", scopes)
+            if scoped_notes:
+                state["note_scopes"] = note_scopes
+        if durable_state.get("ranges"):
+            state["pending_ranges"] = durable_state["ranges"]
+        if deferred_notes:
+            state["note_ranges"] = _ranges(deferred_notes)
+        has_more = more_notes or bool(durable.get("has_more")) or (note_take == limit and bool(durable.get("signals") or durable.get("has_more")))
+        next_cursor = "v7:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
+        return {"signals": page, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
+
+    def _durable_signals_since(self, caller, cursor, *, limit, instant):
+        pending = []
+        ranges = []
+        if isinstance(cursor, dict) and "scopes" in cursor:
+            scopes = {key: [value[0], _copy_ranges(value[1])] for key, value in cursor["scopes"].items()}
+            visible = []
+            has_more = False
+            rows = self.index.list_signals(0, 2**31-1)
+            deferred_by_scope = {}
+            for signal in rows:
+                sid = signal["id"]
+                scope = [signal.get("collection"), sorted(signal.get("zones") or []), signal.get("classification"), signal.get("approval_status")]
+                key = json.dumps(scope, separators=(",", ":"))
+                try:
+                    allowed = (scope[0] in caller.collections and bool(set(scope[1]).intersection(caller.zones))
+                               and classification_at_most(scope[2], caller.max_classification)
+                               and (scope[3] == "approved" or caller.allow_drafts and scope[3] == "draft"))
+                except (ValueError, TypeError):
+                    allowed = False
+                if not allowed:
+                    continue
+                after, ranges_for_scope = scopes.get(key, [0, []])
+                if sid <= after and not _in_ranges(sid, ranges_for_scope):
+                    continue
+                future = not self._signal_visible(caller, signal, instant)
+                if not future and len(visible) == limit:
+                    has_more = True
+                    break
+                if key not in deferred_by_scope:
+                    deferred_by_scope[key] = {row["id"] for row in rows if _in_ranges(row["id"], ranges_for_scope)}
+                deferred = deferred_by_scope[key]
+                if future:
+                    deferred.add(sid)
+                else:
+                    visible.append(_feed_signal(signal))
+                    deferred.discard(sid)
+                scopes[key] = [max(after, sid), ranges_for_scope]
+            for key, deferred in deferred_by_scope.items():
+                if key in scopes:
+                    scopes[key] = [scopes[key][0], _ranges(deferred)]
+            state = {"after": 0, "pending": [], "scopes": scopes}
+            next_cursor = "v2:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
+            return {"signals": visible, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
+        if isinstance(cursor, dict):
+            after, pending = cursor.get("after", 0), cursor.get("pending") or []
+            ranges = _validate_ranges(cursor.get("ranges", []), after)
+        elif isinstance(cursor, str) and cursor.startswith("v2:"):
+            try:
+                state = json.loads(base64.urlsafe_b64decode(cursor[3:].encode()).decode())
+                after, pending = state["after"], state.get("pending", [])
+                ranges = _validate_ranges(state.get("ranges", []), after)
+                if not isinstance(after, int) or after < 0 or not isinstance(pending, list) or any(not isinstance(i, int) or i <= 0 or i > after for i in pending):
+                    raise ValueError
+            except Exception as exc:
+                raise ValueError("Invalid cursor") from exc
+        elif cursor is None or cursor == "":
+            after = 0
+        elif isinstance(cursor, int) and not isinstance(cursor, bool) and cursor >= 0:
+            after = cursor
+        elif isinstance(cursor, str) and re.fullmatch(r"(?:signal:)?[0-9]+", cursor):
+            after = int(cursor.removeprefix("signal:"))
+        else:
+            raise ValueError("Invalid cursor")
+        rows = self.index.list_signals(0, 2**31-1)
+        candidates = [x for x in rows if x["id"] > after or x["id"] in pending or _in_ranges(x["id"], ranges)]
+        visible = []
+        deferred = set(pending) | {x["id"] for x in rows if _in_ranges(x["id"], ranges)}
+        scan = after
+        has_more = False
+        for signal in candidates:
+            sid = signal["id"]
+            try:
+                future = _instant(signal.get("occurred_at") or signal.get("created_at")) > instant
+            except (ValueError, TypeError):
+                future = False
+            if future:
+                deferred.add(sid)
+                scan = max(scan, sid)
+                continue
+            if self._signal_visible(caller, signal, instant):
+                if len(visible) == limit:
+                    has_more = True
+                    break
+                visible.append(_feed_signal(signal))
+                deferred.discard(sid)
+            else:
+                deferred.add(sid)
+            scan = max(scan, sid)
+        state = {"after": scan, "pending": sorted(deferred) if len(deferred) <= 32 else []}
+        if len(deferred) > 32:
+            state["ranges"] = _ranges(deferred)
+        next_cursor = "v2:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
+        return {"signals": visible, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}
+
+    def _playbooks(self):
+        records, after = {}, 0
+        while True:
+            batch = self.index.list_signals(after, 256)
+            if not batch:
+                return records
+            for signal in batch:
+                after = signal["id"]
+                if signal.get("event_type") == "playbook_workflow":
+                    item = signal.get("payload")
+                    if isinstance(item, dict) and "key" in item and "version" in item and item.get("collection") == signal.get("collection") and set(item.get("zones", [])) == set(signal.get("zones", [])):
+                        records[(item["key"], item["version"])] = item
+            if len(batch) < 256:
+                return records
+
+    def _playbook_allowed(self, caller, item):
+        signal = {**item, "approval_status": "approved", "occurred_at": item.get("recorded_at")}
+        if not self._signal_visible(caller, signal, datetime.now(timezone.utc)):
+            return False
+        now = datetime.now(timezone.utc)
+        try:
+            return all(not item.get(field) or (test(_instant(item[field]), now)) for field, test in (
+                ("published_at", lambda a, b: a <= b), ("valid_from", lambda a, b: a <= b), ("valid_to", lambda a, b: a > b),
+                ("recorded_until", lambda a, b: a > b)))
+        except (ValueError, TypeError):
+            return False
+
+    def _save_playbook(self, caller, item):
+        if item["status"] == "published":
+            from pathlib import Path
+            from .vault import load_note
+            import hashlib
+            root_path = self.index.get_vault_root()
+            if not root_path:
+                raise ValueError("A synced vault is required")
+            if root_path:
+                root = Path(root_path).resolve()
+                name = hashlib.sha256((item["key"] + "\0" + item["version"]).encode()).hexdigest()
+                path = root / "playbooks" / (name + ".md")
+                path.parent.mkdir(parents=True, exist_ok=True)
+                from .vault import dump_front_matter_value
+                fields = {"title": item["title"], "playbook_key": item["key"], "version": item["version"], "published_at": item["published_at"], "collection": item["collection"], "zones": item["zones"], "classification": item["classification"], "approval_status": "approved", "recorded_at": item["recorded_at"], "source_ref": item.get("source_ref", ""), "approver": item.get("approver", ""), "status": "published"}
+                for optional in ("valid_from", "valid_to", "recorded_until"):
+                    if item.get(optional):
+                        fields[optional] = item[optional]
+                raw = "---\n" + "".join(f"{k}: {dump_front_matter_value(v)}\n" for k, v in fields.items()) + "---\n" + item["body"] + "\n"
+                with path.open("x", encoding="utf-8") as stream:
+                    stream.write(raw)
+                try:
+                    note = load_note(path, root)
+                    if note.front_matter.collection != item["collection"] or set(note.front_matter.zones) != set(item["zones"]) or note.front_matter.classification != item["classification"] or note.front_matter.playbook_key != item["key"] or str(note.front_matter.version) != str(item["version"]):
+                        raise ValueError("Published playbook metadata changed")
+                    self.index.index_note(note)
+                except Exception:
+                    path.unlink(missing_ok=True)
+                    raise
+                item = {**item, "content_hash": note.content_hash, "citation": {"note_id": note.note_id, "path": str(note.path), "content_hash": note.content_hash, "source_ref": note.front_matter.source_ref}}
+        self.index.record_signal("playbook_workflow", {"_kognos_signal": {"collection": item["collection"], "zones": item["zones"], "classification": item["classification"], "approval_status": "draft" if item["status"] in ("draft", "review") else "approved", "occurred_at": item["recorded_at"]}, "data": item})
+        return dict(item)
+
+    def _playbook_gate(self, caller, action, item):
+        decision = decide(self.gate, action=action, caller=caller, resource=item["key"], tier="institutional", payload=item)
+        if decision["outcome"] != "ALLOW":
+            raise PermissionError("Kognita gate must allow playbook action")
+        return decision
+
+    def create_playbook_draft(self, caller, key, title, body, version, collection, zones, classification="internal", **kwargs):
+        if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
+        self._filter(caller)
+        if not all(isinstance(x, str) and x for x in (key, title, body, version)):
+            raise ValueError("Playbook fields are required")
+        item = dict(key=key, title=title, body=body, version=version, collection=collection, zones=list(zones),
+                    classification=classification, status="draft", author=caller.caller_id,
+                    recorded_at=datetime.now(timezone.utc).isoformat(), published_at=None,
+                    **{k: v for k, v in kwargs.items() if k in ("valid_from", "valid_to", "recorded_until", "source_ref")})
+        if not self._playbook_allowed(caller, item):
+            raise AccessDeniedError("Playbook scope unavailable")
+        if (key, version) in self._playbooks():
+            raise ValueError("Playbook version already exists")
+        self._playbook_gate(caller, "create_playbook_draft", item)
+        return self._save_playbook(caller, item)
+
+    def _transition_playbook(self, caller, key, version, expected, target, *, approver=None, reason=""):
+        if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
+        self._filter(caller)
+        item = self._playbooks().get((key, version))
+        if not item:
+            try:
+                vault = self._vault_playbook(caller, key, version)
+                item = {**vault, "status": "published", "author": "", "collection": caller.collections[0], "zones": caller.zones, "classification": caller.max_classification, "recorded_at": vault.get("published_at")}
+                note = self.index.get_note(vault["citation"]["note_id"]) or {}
+                item.update(collection=note.get("collection") or item["collection"], zones=note.get("zones") or item["zones"], classification=note.get("classification") or item["classification"])
+            except NotFoundError:
+                item = None
+        if not item or not self._playbook_allowed(caller, item):
+            raise NotFoundError("Playbook unavailable")
+        if item["status"] != expected:
+            raise ValueError("Invalid playbook transition")
+        item = dict(item)
+        if target == "published":
+            if approver is not None and approver != caller.caller_id:
+                raise PermissionError("Approver must be the authenticated caller")
+            if caller.caller_id.strip() == item["author"].strip():
+                raise PermissionError("Independent approver required")
+            validate_tier("institutional", {"knowledge_lead_approval": caller.caller_id}, item["author"])
+            decision = self._playbook_gate(caller, "publish_playbook", item)
+            item.update(published_at=datetime.now(timezone.utc).isoformat(), approver=approver or caller.caller_id,
+                        decision_id=decision["decision_id"], evidence_id=decision["evidence_id"])
+        elif target == "deprecated":
+            decision = self._playbook_gate(caller, "deprecate_playbook", item)
+            item.update(deprecation_reason=reason, deprecation_decision_id=decision["decision_id"], deprecation_evidence_id=decision["evidence_id"])
+        item["status"] = target
+        if target == "deprecated":
+            item.pop("body", None)
+            self._close_published_playbook(caller, item, reason)
+        return self._save_playbook(caller, item)
+
+    def _close_published_playbook(self, caller, item, reason):
+        from pathlib import Path
+        from .vault import write_end_record, read_end_records
+        citation = item.get("citation") or {}
+        note_id = citation.get("note_id")
+        if not note_id:
+            try:
+                note_id = self._vault_playbook(caller, item["key"], item.get("version"))["citation"]["note_id"]
+            except NotFoundError:
+                return
+        root = Path(self.index.get_vault_root()).resolve()
+        existing = self.index.get_end_record(note_id)
+        if existing and _instant(existing["recorded_until"]) <= datetime.now(timezone.utc) and _instant(existing["valid_to"]) <= datetime.now(timezone.utc):
+            return
+        note = self.index.get_note(note_id) or {}
+        now = datetime.now(timezone.utc).isoformat()
+        event = {"note_id": note_id, "valid_to": now, "recorded_until": now, "reason": reason or "deprecated",
+                 "decision_id": item.get("deprecation_decision_id"), "evidence_id": item.get("deprecation_evidence_id"),
+                 "actor": caller.caller_id, "action_at": now, "occurred_at": now,
+                 "collection": note.get("collection") or item["collection"], "zones": note.get("zones") or item["zones"],
+                 "classification": note.get("classification") or item["classification"],
+                 "approval_status": note.get("approval_status") or "approved"}
+        from .vault import write_linked_end_record, read_end_record_history
+        history = read_end_record_history(root).get(note_id, [])
+        if history:
+            prior = max(history, key=lambda item: _instant(item["recorded_until"]))
+            if _instant(prior["recorded_until"]) <= datetime.now(timezone.utc) and _instant(prior["valid_to"]) <= datetime.now(timezone.utc):
+                return
+            event["prior_recorded_until"] = prior["recorded_until"]
+            write_linked_end_record(root, event)
+            self.index.replace_end_record(event)
+        else:
+            write_end_record(root, event)
+            self.index.record_end_record(event)
+
+    def submit_playbook_for_review(self, caller, key, version):
+        return self._transition_playbook(caller, key, version, "draft", "review")
+
+    def publish_playbook(self, caller, key, version, approver=None):
+        return self._transition_playbook(caller, key, version, "review", "published", approver=approver)
+
+    def deprecate_playbook(self, caller, key, version, reason=""):
+        return self._transition_playbook(caller, key, version, "published", "deprecated", reason=reason)
+
+    def get_playbook(self, caller, key, version=None, include_draft=False, include_deprecated=False):
+        self._filter(caller)
+        items = []
+        for (k, v), item in self._playbooks().items():
+            if k != key or (version is not None and v != version) or not self._playbook_allowed(caller, item):
+                continue
+            citation = item.get("citation") or {}
+            closure = self.index.get_end_record(citation["note_id"]) if citation.get("note_id") and hasattr(self.index, "get_end_record") else None
+            closed = bool(closure and _instant(closure["recorded_until"]) <= datetime.now(timezone.utc) and _instant(closure["valid_to"]) <= datetime.now(timezone.utc))
+            if closed and item["status"] == "published":
+                item = {**item, "status": "deprecated"}
+            if item["status"] == "published" and citation.get("note_id") and not any(row["note_id"] == citation["note_id"] for row in self.index.filter_catalog(self._filter(caller, approval_statuses=["approved"]), limit=2**31-1)):
+                continue
+            if citation.get("note_id"):
+                # The vault is canonical: serve its current sections, not the text stored at publication.
+                note = self.index.get_note(citation["note_id"])
+                if (not note or note["collection"] not in caller.collections or not set(note["zones"]).intersection(caller.zones)
+                        or not classification_at_most(note["classification"], caller.max_classification) or note["approval_status"] != "approved"):
+                    continue
+                item = {**item, "body": self._render(self._sections(note["note_id"], caller)), "content_hash": note["content_hash"],
+                        "citation": {**citation, "content_hash": note["content_hash"]}}
+            if item["status"] == "published" or item["status"] == "draft" and include_draft and caller.allow_drafts or item["status"] == "deprecated" and include_deprecated:
+                items.append(item)
+        try:
+            vault = self._vault_playbook(caller, key, version)
+            workflow = self._playbooks().get((key, vault["version"]))
+            closure = self.index.get_end_record(vault["citation"]["note_id"]) if hasattr(self.index, "get_end_record") else None
+            closed = bool(closure and _instant(closure["recorded_until"]) <= datetime.now(timezone.utc) and _instant(closure["valid_to"]) <= datetime.now(timezone.utc))
+            if (not workflow or workflow.get("status") != "deprecated") and not closed:
+                items.append({**vault, "status": "published"})
+        except NotFoundError:
+            pass
+        if not items:
+            raise NotFoundError("Playbook unavailable")
+        def sort_key(item):
+            return (_instant(item.get("published_at") or item.get("recorded_at") or "0001-01-01"), str(item.get("version") or ""))
+        return max(items, key=sort_key)
+
     def propose(self, caller: CallerContext, kind: str, payload: dict) -> dict:
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
         if kind not in ("working", "relationship", "institutional", "verified_fact") or not isinstance(payload, dict) or not payload:
             raise ValueError("Invalid proposal")
+        validate_tier(kind, payload, caller.caller_id)
+        decision = decide(self.gate, action="propose", caller=caller, resource=kind, tier=kind, payload=payload)
         proposal_id = str(uuid.uuid4())
-        self.index.record_proposal(proposal_id, kind, payload, caller.caller_id)
-        return {"proposalId": proposal_id}
+        self.index.record_proposal(proposal_id, kind, {**payload, "_kognita_decision": decision}, caller.caller_id)
+        return {"proposalId": proposal_id, **decision}
+
+    def apply_writeback(self, caller: CallerContext, tier: str, note) -> dict:
+        """Apply a new note to the index after a fresh gate decision."""
+        if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
+        self._filter(caller)
+        from .vault import content_hash
+        if note.content_hash != content_hash(note.raw_text):
+            raise ValueError("Note content hash does not match content")
+        from pathlib import Path
+        from .vault import load_note
+        canonical = load_note(Path("/") / (note.note_id + ".md"), Path("/"), data=note.raw_text.encode("utf-8"))
+        if canonical.front_matter != note.front_matter or canonical.body != note.body or canonical.sections != note.sections:
+            raise ValueError("Note metadata does not match canonical content")
+        if any(not classification_at_most(section.classification, caller.max_classification) for section in canonical.sections):
+            raise AccessDeniedError("Note section outside caller scope")
+        if any(part.startswith(".") for part in note.note_id.split("/")):
+            raise ValueError("Invalid note ID")
+        if note.front_matter.playbook_key or note.front_matter.published_at or note.front_matter.collection == "playbooks":
+            raise ValueError("Playbook publication requires the playbook workflow")
+        if tier == "working" and not note.front_matter.extra.get("expires_at"):
+            raise ValueError("Working memory requires expires_at")
+        payload = {**asdict(note.front_matter), **note.front_matter.extra, "note_id": note.note_id, "source_ref": note.front_matter.source_ref,
+                   "body": note.body, "content_hash": note.content_hash, "collection": note.front_matter.collection,
+                   "zones": note.front_matter.zones, "classification": note.front_matter.classification, "approval_status": note.front_matter.approval_status,
+                   "playbook_key": note.front_matter.playbook_key, "version": note.front_matter.version, "published_at": note.front_matter.published_at}
+        validate_tier(tier, payload, caller.caller_id)
+        fm = note.front_matter
+        if (fm.collection not in caller.collections or not set(fm.zones).intersection(caller.zones)
+                or not classification_at_most(fm.classification, caller.max_classification)):
+            raise AccessDeniedError("Note outside caller scope")
+        decision = decide(self.gate, action="apply", caller=caller, resource=note.note_id, tier=tier, payload=payload)
+        if self.index.get_note(note.note_id) is not None:
+            raise ValueError("Existing notes cannot be overwritten")
+        audit_id = str(uuid.uuid4())
+        self.index.record_proposal(audit_id, tier, {**payload, "_kognita_decision": decision}, caller.caller_id)
+        from pathlib import Path
+        from .vault import load_note, content_hash
+        if note.content_hash != content_hash(note.raw_text):
+            raise ValueError("Note content hash does not match content")
+        root_path = self.index.get_vault_root()
+        if not root_path:
+            raise ValueError("A synced vault is required")
+        root = Path(root_path).resolve()
+        path = (root / (note.note_id + ".md")).resolve()
+        if not path.is_relative_to(root) or path.relative_to(root).with_suffix("").as_posix() != note.note_id:
+            raise ValueError("Invalid note ID")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        created = False
+        try:
+            with path.open("x", encoding="utf-8") as stream:
+                created = True
+                stream.write(note.raw_text)
+            persisted = load_note(path, root)
+            self.index.index_note(persisted)
+        except Exception:
+            if created:
+                path.unlink(missing_ok=True)
+            raise
+        return {"proposalId": audit_id, **decision}
+
+    def append_end_record(self, caller, vault_root, note_id, valid_to=None, recorded_until=None, reason="", supersedes_payload=None):
+        """Close a note by appending an auditable vault event."""
+        from pathlib import Path
+        from .vault import load_note, write_end_record, read_end_records
+
+        if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
+        self._filter(caller)
+        payload = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until,
+                   "reason": reason, "supersedes_payload": supersedes_payload}
+        started = datetime.now(timezone.utc)
+        decision = decide(self.gate, action="append_end_record", caller=caller, resource=note_id, tier="institutional", payload=payload)
+        if not hasattr(self.index, "record_end_record") or not hasattr(self.index, "get_end_record"):
+            raise NotImplementedError("Index backend does not support end records")
+        root = Path(vault_root).resolve()
+        if not root.is_dir():
+            raise ValueError("Vault root must be an existing directory")
+        note = self.index.get_note(note_id)
+        if not note or note["collection"] not in caller.collections or not set(note["zones"]).intersection(caller.zones) or not classification_at_most(note["classification"], caller.max_classification):
+            raise NotFoundError("Note unavailable")
+        source = (root / note["path"]).resolve()
+        if not source.is_relative_to(root) or not source.is_file() or load_note(source, root).content_hash != note["content_hash"]:
+            raise ValueError("Indexed note does not match vault")
+        original = load_note(source, root)
+        if any(not classification_at_most(section.classification, caller.max_classification) for section in original.sections):
+            raise AccessDeniedError("Note section outside caller scope")
+        validate_tier("institutional", {"knowledge_lead_approval": decision.get("knowledge_lead_approval")}, caller.caller_id)
+        if self.index.get_end_record(note_id) or any(e["note_id"] == note_id for e in read_end_records(root)):
+            raise ValueError("Note is already closed")
+        closed_at = started
+        valid_to, recorded_until = end_times(note, valid_to, recorded_until, now=closed_at)
+        replacement_path = None
+        replacement = None
+        replacement_created = False
+        event = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until, "reason": reason, "decision_id": decision["decision_id"], "evidence_id": decision["evidence_id"], "knowledge_lead_approval": decision.get("knowledge_lead_approval"), "actor": caller.caller_id, "action_at": closed_at.isoformat(), "occurred_at": closed_at.isoformat(), **{k: note[k] for k in ("collection", "zones", "classification", "approval_status")}}
+        try:
+            if supersedes_payload is not None:
+                if not isinstance(supersedes_payload, dict):
+                    raise ValueError("Superseding payload must be an object")
+                allowed = {"note_id", "body", "title", "ontology_class", "owner", "source_ref", "expires_at", "retention_date"}
+                if set(supersedes_payload) - allowed:
+                    raise ValueError("Unsupported replacement field")
+                if any(not isinstance(k, str) or not re.fullmatch(r"[a-z_]+", k) for k in supersedes_payload):
+                    raise ValueError("Invalid replacement field")
+                new_id = supersedes_payload.get("note_id")
+                if not isinstance(new_id, str) or not new_id or new_id.startswith(".") or any(part in ("", ".", "..") or part.startswith(".") for part in new_id.split("/")):
+                    raise ValueError("Invalid replacement note ID")
+                replacement_path = (root / (new_id + ".md")).resolve()
+                if not replacement_path.is_relative_to(root) or not replacement_path.parent.is_dir() or self.index.get_note(new_id):
+                    raise ValueError("Invalid or existing replacement")
+                fields = {key: getattr(original.front_matter, key) for key in ("title", "ontology_class", "collection", "classification", "owner", "source_ref", "approval_status", "retention_date") if getattr(original.front_matter, key) is not None}
+                fields.update(zones=note["zones"], valid_from=valid_to, recorded_at=recorded_until, supersedes=note_id)
+                if original.front_matter.extra.get("expires_at"):
+                    fields["expires_at"] = original.front_matter.extra["expires_at"]
+                fields.update({k: v for k, v in supersedes_payload.items() if k not in ("note_id", "body", "supersedes", "valid_from", "recorded_at", "valid_to", "recorded_until")})
+                if fields["collection"] not in caller.collections or not set(fields["zones"]).intersection(caller.zones) or not classification_at_most(fields["classification"], caller.max_classification):
+                    raise AccessDeniedError("Replacement outside caller scope")
+                overrides = original.front_matter.sections
+                from .vault import dump_front_matter_value
+                section_yaml = "sections:\n" + "".join(f"  - anchor: {dump_front_matter_value(x.anchor)}\n    classification: {dump_front_matter_value(x.classification)}\n" for x in overrides) if overrides else ""
+                text = "---\n" + "".join(f"{k}: {dump_front_matter_value(v)}\n" for k, v in fields.items()) + section_yaml + "---\n" + str(supersedes_payload.get("body", "")) + "\n"
+                if replacement_path.exists():
+                    raise ValueError("Replacement already exists")
+                replacement = load_note(replacement_path, root, data=text.encode("utf-8"))
+                fm = replacement.front_matter
+                if fm.collection != note["collection"] or set(fm.zones) != set(note["zones"]) or fm.classification != note["classification"] or fm.approval_status != note["approval_status"]:
+                    raise AccessDeniedError("Replacement scope changed")
+                if fm.playbook_key or fm.published_at:
+                    raise AccessDeniedError("Replacement introduced playbook publication")
+                if original.front_matter.extra.get("expires_at") and fm.extra.get("expires_at") != original.front_matter.extra.get("expires_at"):
+                    raise AccessDeniedError("Replacement dropped expiry")
+                if original.front_matter.retention_date and (not fm.retention_date or _instant(fm.retention_date) < _instant(original.front_matter.retention_date)):
+                    raise AccessDeniedError("Replacement dropped retention")
+                if fm.collection == "playbooks" or fm.playbook_key:
+                    raise AccessDeniedError("Replacement cannot publish a playbook")
+                original_classes = {x.anchor: x.classification for x in original.sections}
+                replacement_classes = {x.anchor: x.classification for x in replacement.sections}
+                if any(anchor not in replacement_classes or not classification_at_most(level, replacement_classes[anchor]) for anchor, level in original_classes.items() if level != original.front_matter.classification):
+                    raise AccessDeniedError("Replacement lowers section classification")
+                event["superseding_note_id"] = new_id
+            ledger_path = write_end_record(root, event)
+            try:
+                if replacement is not None:
+                    with replacement_path.open("x", encoding="utf-8") as stream:
+                        replacement_created = True
+                        stream.write(text)
+                self.index.record_end_record(event, replacement)
+            except Exception:
+                if replacement_created:
+                    replacement_path.unlink(missing_ok=True)
+                    replacement_created = False
+                ledger_path.unlink()
+                raise
+        except Exception:
+            if replacement_created:
+                replacement_path.unlink()
+            raise
+        return event
+
+    def apply_proposal(self, caller, proposal_id, note):
+        if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
+        row = self.index.get_proposal(proposal_id)
+        if not row:
+            raise NotFoundError("Proposal unavailable")
+        payload = row["payload"]
+        if row["submitted_by"] != caller.caller_id:
+            raise AccessDeniedError("Proposal does not match note")
+        bound = False
+        if payload.get("note_id") != note.note_id or payload.get("content_hash") != note.content_hash:
+            raise AccessDeniedError("Proposal is not bound to a note")
+        if "text" in payload and payload.get("text") not in (note.body, note.body.strip()):
+            raise AccessDeniedError("Proposal does not match note")
+        if "body" in payload and payload.get("body") != note.body:
+            raise AccessDeniedError("Proposal does not match note")
+        for key in ("collection", "zones", "classification", "approval_status"):
+            if key in payload and payload.get(key) != getattr(note.front_matter, key):
+                raise AccessDeniedError("Proposal scope does not match note")
+        if payload.get("_applied"):
+            raise AccessDeniedError("Proposal already applied")
+        result = self.apply_writeback(caller, row["kind"], note)
+        self.index.mark_proposal_applied(proposal_id)
+        self.index.record_proposal(str(uuid.uuid4()), row["kind"], {**payload, "_applied": True, "_proposal_id": proposal_id, "_applied_note_id": note.note_id, "_applied_content_hash": note.content_hash}, caller.caller_id)
+        return {**result, "proposalId": proposal_id}
 
     def health(self, caller: CallerContext | None = None) -> dict:
         return self.index.stats()

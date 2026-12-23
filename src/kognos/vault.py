@@ -48,8 +48,30 @@ def _scalar(value: str):
     return value
 
 
+_UNSAFE_BREAKS = {"\u0085": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+
+
+def dump_front_matter_value(value) -> str:
+    """Serialize a front-matter value without raw Unicode line breaks."""
+    import json
+    dumped = json.dumps(value, ensure_ascii=False)
+    for raw, escaped in _UNSAFE_BREAKS.items():
+        dumped = dumped.replace(raw, escaped)
+    return dumped
+
+
+def _front_matter_lines(text: str) -> list[str]:
+    if text == "":
+        return []
+    parts = text.split("\n")
+    lines = [part + "\n" for part in parts[:-1]]
+    if parts[-1] != "":
+        lines.append(parts[-1])
+    return lines
+
+
 def parse_front_matter(text: str) -> tuple[dict, str]:
-    lines = text.splitlines(keepends=True)
+    lines = _front_matter_lines(text)
     if not lines or lines[0].strip() != "---":
         return {}, text
     end = next((i for i in range(1, len(lines)) if lines[i].strip() == "---"), None)
@@ -97,7 +119,7 @@ def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
         raise ValueError("Duplicate section override")
     result, used, stack = [], {"__preamble__"}, []
     heading, level, anchor, content = "", 0, "__preamble__", []
-    effective = fm.classification
+    effective = max((fm.classification, overrides.get("__preamble__", fm.classification)), key=classification_rank)
     fence = None
     def flush():
         if content or level:
@@ -173,6 +195,14 @@ def load_note(path: Path | str, vault_root: Path | str, *, data: bytes | None = 
                 _instant(value)
             except (ValueError, TypeError) as exc:
                 raise ValueError(f"Invalid {name}") from exc
+    expiry = fm.extra.get("expires_at")
+    if expiry is not None:
+        if not isinstance(expiry, str) or not expiry.strip():
+            raise ValueError("Invalid expires_at")
+        try:
+            fm.extra["expires_at"] = _instant(expiry).isoformat()
+        except (ValueError, TypeError) as exc:
+            raise ValueError("Invalid expires_at") from exc
     classification_rank(fm.classification)
     for override in fm.sections:
         classification_rank(override.classification)
@@ -210,4 +240,91 @@ def is_active_at(note_or_fm: VaultNote | NoteFrontMatter, as_of_valid: str | Non
         t = _instant(when) if when else now
         if (start and _instant(start) > t) or (end and t >= _instant(end)):
             return False
+    if isinstance(note_or_fm, VaultNote) and getattr(note_or_fm, "source_path", None):
+        root = note_or_fm.source_path
+        for _ in note_or_fm.path.parts:
+            root = root.parent
+        for event in read_end_records(root):
+            if event["note_id"] == note_or_fm.note_id:
+                valid = _instant(as_of_valid) if as_of_valid else now
+                recorded = _instant(as_of_recorded) if as_of_recorded else now
+                if recorded >= _instant(event["recorded_until"]) and valid >= _instant(event["valid_to"]):
+                    return False
+    expiry = fm.extra.get("expires_at")
+    if expiry and _instant(expiry) <= now:
+        return False
     return True
+
+
+def current_note_events(notes, *, include_future=False):
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    events = []
+    for note in notes:
+        if not note:
+            continue
+        if not include_future and note.get("recorded_at") and _instant(note["recorded_at"]) > now:
+            continue
+        for field in ("recorded_at", "valid_to", "recorded_until"):
+            if note.get(field) and (include_future or _instant(note[field]) <= now):
+                events.append({"note_id": note["note_id"], "field": field, "timestamp": note[field]})
+        if note.get("supersedes") and note.get("recorded_at"):
+            events.append({"note_id": note["note_id"], "field": "supersedes", "timestamp": note["recorded_at"]})
+    return events
+
+
+def write_end_record(root, event):
+    """Create an exclusively created closure ledger entry."""
+    import json
+    ledger = Path(root).resolve() / ".kognos" / "end-records"
+    ledger.mkdir(parents=True, exist_ok=True)
+    path = ledger / (hashlib.sha256(event["note_id"].encode()).hexdigest() + ".md")
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(event, sort_keys=True) + "\n")
+    return path
+
+
+def read_end_record_history(root):
+    import json
+    ledger = Path(root).resolve() / ".kognos" / "end-records"
+    history = {}
+    for path in sorted(ledger.glob("*.md")):
+        event = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(event, dict) or not isinstance(event.get("note_id"), str) or not event["note_id"].strip():
+            raise ValueError(f"Invalid closure ledger entry: {path}")
+        for field in ("valid_to", "recorded_until"):
+            if not isinstance(event.get(field), str) or not event[field].strip():
+                raise ValueError(f"Invalid {field} in closure ledger: {path}")
+            _instant(event[field])
+        history.setdefault(event["note_id"], []).append(event)
+    for note_id, events in history.items():
+        if len(events) == 1:
+            continue
+        stamps = {event["recorded_until"] for event in events}
+        linked = [event for event in events if event.get("prior_recorded_until")]
+        if len(stamps) != len(events) or len(linked) != len(events) - 1 or any(event["prior_recorded_until"] not in stamps for event in linked):
+            raise ValueError(f"Duplicate closure ledger entry: {note_id}")
+    return history
+
+
+def read_end_records(root):
+    history = read_end_record_history(root)
+    result = []
+    from datetime import datetime, timezone
+    now = datetime.now(timezone.utc)
+    for events in history.values():
+        active = [event for event in events if _instant(event["recorded_until"]) <= now and _instant(event["valid_to"]) <= now]
+        chosen = min(active or events, key=lambda event: (_instant(event["valid_to"]), _instant(event["recorded_until"])))
+        result.append(chosen)
+    return result
+
+
+def write_linked_end_record(root, event):
+    """Append a second closure that links to an existing record for the same note."""
+    import json
+    ledger = Path(root).resolve() / ".kognos" / "end-records"
+    ledger.mkdir(parents=True, exist_ok=True)
+    path = ledger / (hashlib.sha256((event["note_id"] + "\n" + event["recorded_until"]).encode()).hexdigest() + ".md")
+    with path.open("x", encoding="utf-8") as stream:
+        stream.write(json.dumps(event, sort_keys=True) + "\n")
+    return path

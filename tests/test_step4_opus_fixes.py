@@ -126,15 +126,15 @@ def test_postgres_service_all_tools_and_storage(setup):
 
     vault, _, caller = setup
     (vault / 'signal.md').write_text('---\nontology_class: Signal\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01\n---\nhello\n')
-    (vault / 'play.md').write_text('---\nplaybook_key: sample\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
+    (vault / 'play.md').write_text('---\nplaybook_key: sample\npublished_at: 2020-01-01\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
     index = PostgresAgeIndexBackend(connection=FakePostgresConnection())
     index.ensure_schema()
     for path in vault_paths(vault): index.index_note(load_note(path, vault))
-    service = FirmBrainService(index)
+    service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
     responses = [service.whoami(caller), service.get_truth_map(caller),
                  service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'),
                  service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'),
-                 service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello'}),
+                 service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello', 'run_id': 'run-1', 'expires_at': '2099-01-01'}),
                  service.health(caller)]
     assert responses[2]['passages'] and responses[6]['signals']
     for response in responses: json.dumps(response)
@@ -144,6 +144,7 @@ def test_postgres_service_all_tools_and_storage(setup):
 
 
 def test_postgres_graph_isolation_and_preserved_links(tmp_path):
+    from kognos.models import CatalogFilter
     from kognos.adapters.postgres import PostgresAgeIndexBackend
     from test_step4 import FakePostgresConnection, _graph_note
 
@@ -158,10 +159,10 @@ def test_postgres_graph_isolation_and_preserved_links(tmp_path):
     second.index_note(_graph_note(tmp_path, 'a', 'other'))
     assert 'hello' in first.get_note('a')['body'] and 'other' in second.get_note('a')['body']
     assert first.search_text('what about hello')
-    assert [h.note_id for h in first.neighbours('a', link_types='related')] == ['b']
+    assert [h.note_id for h in first.neighbours('a', link_types='related', filters=CatalogFilter(max_classification='internal'))] == ['b']
     assert first.remove_note('b')
     first.index_note(_graph_note(tmp_path, 'b'))
-    assert [h.note_id for h in first.neighbours('a', link_types='related')] == ['b']
+    assert [h.note_id for h in first.neighbours('a', link_types='related', filters=CatalogFilter(max_classification='internal'))] == ['b']
     assert any('n.title = null' in sql and 'DETACH DELETE' not in sql for sql, _ in conn.calls)
 
 
@@ -194,13 +195,13 @@ def test_neo4j_service_all_tools_and_nulls(setup):
 
     vault, _, caller = setup
     (vault / 'signal.md').write_text('---\nontology_class: Signal\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\nrecorded_at: 2020-01-01\n---\nhello\n')
-    (vault / 'play.md').write_text('---\nplaybook_key: sample\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
+    (vault / 'play.md').write_text('---\nplaybook_key: sample\npublished_at: 2020-01-01\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: approved\n---\nhello\n')
     index = Neo4jIndexBackend(driver=FakeNeo4jDriver())
     index.ensure_schema()
     for path in vault_paths(vault): index.index_note(load_note(path, vault))
     assert index.get_note('play')['valid_to'] is None
-    service = FirmBrainService(index)
-    responses = [service.whoami(caller), service.get_truth_map(caller), service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'), service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'), service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello'}), service.health(caller)]
+    service = FirmBrainService(index, gate=lambda **kwargs: {'outcome': 'ALLOW', 'decision_id': 'd', 'evidence_id': 'e'})
+    responses = [service.whoami(caller), service.get_truth_map(caller), service.get_context_pack(caller, 'what about hello'), service.get_playbook(caller, 'sample'), service.resolve_source(caller, 'Policy'), service.get_passage(caller, 'a'), service.list_signals_since(caller), service.propose(caller, 'working', {'text': 'hello', 'run_id': 'run-1', 'expires_at': '2099-01-01'}), service.health(caller)]
     assert responses[2]['passages'] and responses[6]['signals']
     for response in responses: json.dumps(response)
     ident = index.record_signal('created', {'value': 1})

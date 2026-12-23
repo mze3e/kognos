@@ -122,16 +122,18 @@ class FakePostgresConnection:
         CREATE TABLE kognos_sections (graph_name text not null, note_id text, anchor text, heading text, level integer, classification text, body text, position integer, primary key(graph_name,note_id,anchor));
         CREATE TABLE kognos_edges (graph_name text not null, source_id text, target_id text, relation text, classification text, anchor text, primary key(graph_name,source_id,target_id,relation,anchor));
         CREATE TABLE kognos_vectors (graph_name text not null, note_id text, anchor text, embedding text, dimensions integer, model_signature text, primary key(graph_name,note_id,anchor));
+        CREATE TABLE kognos_end_records (graph_name text not null, note_id text not null, event_json text not null, primary key(graph_name,note_id));
         CREATE TABLE kognos_meta (graph_name text not null, key text, value text, primary key(graph_name,key));
         CREATE TABLE kognos_signals (id integer primary key autoincrement, graph_name text not null, event_type text, payload text, created_at text);
         CREATE TABLE kognos_proposals (proposal_id text, graph_name text not null, kind text, payload text, submitted_by text, status text, created_at text, primary key(graph_name,proposal_id));
+        CREATE TABLE kognos_note_events (graph_name text not null, seq integer primary key autoincrement, note_id text, field text, timestamp text, scope text);
         ''')
 
     def execute(self, sql, params=()):
         import json
         import math
         self.calls.append((sql, params))
-        if sql.startswith(('CREATE ', 'LOAD ', 'SET search_path', 'SELECT ag_catalog.create_graph', 'SELECT * FROM ag_catalog.cypher')):
+        if sql.startswith(('CREATE ', 'ALTER TABLE kognos_note_events', 'SELECT pg_advisory_xact_lock', 'SELECT attname', 'SELECT indexname', 'LOAD ', 'SET search_path', 'SELECT ag_catalog.create_graph', 'SELECT * FROM ag_catalog.cypher')):
             return self.db.execute('SELECT 1 WHERE 0')
         if 'to_tsvector' in sql or '<=>' in sql:
             rows = self.db.execute('''SELECT n.note_id,n.path,s.anchor,n.title,s.classification,n.content_hash,s.body,s.heading,v.embedding
@@ -156,7 +158,7 @@ class FakePostgresConnection:
                 def fetchall(self): return hits
             return Results()
         params = tuple(json.dumps(v) if isinstance(v, list) else v for v in params)
-        sql = sql.replace('%s', '?').replace('::vector', '')
+        sql = sql.replace('%s', '?').replace('::vector', '').replace('::text', '')
         cur = self.db.execute(sql, params)
         if sql.startswith('SELECT note_id,path,title,ontology_class,collection,classification,zones'):
             rows = cur.fetchall()
@@ -256,6 +258,8 @@ class FakeNeo4jDriver:
         self.signals = []
         self.meta = {}
         self.proposals = []
+        self.end_records = {}
+        self.note_events = []
 
     def session(self, database=None):
         return self
@@ -265,15 +269,16 @@ class FakeNeo4jDriver:
     def close(self): self.closed = True
     def begin_transaction(self):
         import copy
-        self._snapshot = copy.deepcopy((self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals))
+        self._snapshot = copy.deepcopy((self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals, self.end_records))
         return self
     def commit(self): self._snapshot = None
     def rollback(self):
-        self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals = self._snapshot
+        self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals, self.end_records = self._snapshot
         self._snapshot = None
 
     def run(self, cypher, params):
         import math
+        from datetime import datetime, timezone
         from kognos.vault import _instant
         self.calls.append((cypher, params.copy()))
         namespace = params['index_id']
@@ -281,7 +286,28 @@ class FakeNeo4jDriver:
         def key(note_id): return note_id if namespace == 'kognos_default' else (namespace, note_id)
         def owns(n): return n.get('index_id', 'kognos_default') == namespace
         def clean(props): return {k: v for k, v in props.items() if v is not None}
-        if cypher.startswith('CREATE CONSTRAINT'): return []
+        if cypher.startswith(('CREATE CONSTRAINT', 'DROP CONSTRAINT')): return []
+        if cypher.startswith('MATCH (e:KognosNoteEvent'):
+            return [dict(seq=e['seq'], note_id=e['note_id'], field=e['field'], timestamp=e['timestamp'], scope=e.get('scope')) for e in self.note_events if e['index_id'] == namespace and e['seq'] > params['after']]
+        if cypher.startswith("MERGE (m:KognosMeta {index_id: $index_id, key: 'note_event_seq'})"):
+            for event in params['events']:
+                previous = [e for e in self.note_events if e['index_id'] == namespace and all(e[k] == event[k] for k in ('note_id', 'field', 'timestamp'))]
+                if not previous or previous[-1].get('scope') != event.get('scope'):
+                    seq = self.meta.get((namespace, 'note_event_seq'), 0) + 1
+                    self.meta[(namespace, 'note_event_seq')] = seq
+                    self.note_events.append({**event, 'index_id': namespace, 'seq': seq})
+            return [{'count': len(params['events'])}]
+        if cypher.startswith('MATCH (e:KognosEndRecord'):
+            if 'DELETE e' in cypher:
+                self.end_records = {k:v for k,v in self.end_records.items() if k[0] != namespace}
+                return []
+            if 'RETURN e.note_id AS note_id' in cypher:
+                return [{'note_id': key[1]} for key in self.end_records if key[0] == namespace]
+            event = self.end_records.get((namespace, params['note_id']))
+            return [{'event_json': event['event_json']}] if event else []
+        if cypher.startswith('CREATE (e:KognosEndRecord'):
+            self.end_records[(namespace, params['note_id'])] = params.copy()
+            return []
         if cypher.startswith('MERGE (m:KognosMeta'):
             if 'signal_sequence' in cypher:
                 ident = self.meta.get((namespace, 'signal_sequence'), 0) + 1
@@ -291,6 +317,9 @@ class FakeNeo4jDriver:
             self.meta[(namespace, params['key'])] = params['value']; return []
         if cypher.startswith('CREATE (p:KognosProposal'):
             self.proposals.append(clean(params)); return [{'id': params['proposal_id']}]
+        if 'MATCH (m:KognosMeta' in cypher and 'key: $key' in cypher:
+            value = self.meta.get((namespace, params['key']))
+            return [{'value': value}] if value is not None else []
         if 'MATCH (m:KognosMeta' in cypher:
             return [dict(key=k[1], value=v) for k, v in self.meta.items() if k[0] == namespace]
         if 'MATCH (s:KognosSignal' in cypher:
@@ -334,6 +363,8 @@ class FakeNeo4jDriver:
             return [dict(note_id=n['note_id'], content_hash=n['content_hash']) for n in self.notes.values() if owns(n) and n.get('indexed')]
         def allowed(n):
             if not owns(n) or not n.get('indexed'): return False
+            event = self.end_records.get((namespace, n['note_id']))
+            if event and _instant(params['recorded']) >= _instant(event['recorded_until']) and _instant(params['valid']) >= _instant(event['valid_to']): return False
             if params['collections'] is not None and n['collection'] not in params['collections']: return False
             if params['zones'] is not None and not set(n.get('zones', [])).intersection(params['zones']): return False
             if n['classification'] not in params['classifications'] or n['approval_status'] not in params['statuses']: return False
@@ -342,9 +373,10 @@ class FakeNeo4jDriver:
             for start, end, point in [('valid_from', 'valid_to', params['valid']), ('recorded_at', 'recorded_until', params['recorded'])]:
                 if n.get(start) and _instant(n[start]) > _instant(point): return False
                 if n.get(end) and _instant(point) >= _instant(n[end]): return False
+            if n.get('run_id') not in (None, '') and not n.get('expires_at') and not n.get('source_ref') and not n.get('verifier') and not n.get('knowledge_lead_approval'): return False
             return True
         if 'properties(n) AS note' in cypher:
-            return [{'note': n.copy()} for n in sorted(self.notes.values(), key=lambda n: n['note_id']) if allowed(n)][:params['limit']]
+            return [{'note': n.copy()} for n in sorted(self.notes.values(), key=lambda n: n['note_id']) if allowed(n)]
         if 'properties(n) AS source' in cypher:
             return [dict(source=self.notes[src], target=self.notes[e['target']], edge=e)
                     for src, e in self.edges if src in self.notes and e['target'] in self.notes
@@ -365,8 +397,8 @@ class FakeNeo4jDriver:
                 q = params['vector']; norm = math.sqrt(sum(x*x for x in v) * sum(x*x for x in q))
                 score = sum(x*y for x, y in zip(v, q)) / norm if norm else 0
                 if score <= 0 or score < params['min_score']: continue
-            results.append(dict(note_id=note_id, path=n['path'], anchor=anchor, title=n['title'], classification=s['classification'], content_hash=n['content_hash'], body=s['body'], score=score))
-        return sorted(results, key=lambda r: (-r['score'], r['note_id'], r['anchor']))[:params['limit']]
+            results.append(dict(note_id=note_id, path=n['path'], anchor=anchor, title=n['title'], classification=s['classification'], content_hash=n['content_hash'], body=s['body'], expires_at=n.get('expires_at'), score=score))
+        return sorted(results, key=lambda r: (-r['score'], r['note_id'], r['anchor']))
 
 
 @pytest.fixture
