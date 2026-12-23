@@ -133,7 +133,7 @@ class FakePostgresConnection:
         import json
         import math
         self.calls.append((sql, params))
-        if sql.startswith(('CREATE ', 'ALTER TABLE kognos_note_events', 'SELECT pg_advisory_xact_lock', 'LOAD ', 'SET search_path', 'SELECT ag_catalog.create_graph', 'SELECT * FROM ag_catalog.cypher')):
+        if sql.startswith(('CREATE ', 'ALTER TABLE kognos_note_events', 'SELECT pg_advisory_xact_lock', 'SELECT attname', 'SELECT indexname', 'LOAD ', 'SET search_path', 'SELECT ag_catalog.create_graph', 'SELECT * FROM ag_catalog.cypher')):
             return self.db.execute('SELECT 1 WHERE 0')
         if 'to_tsvector' in sql or '<=>' in sql:
             rows = self.db.execute('''SELECT n.note_id,n.path,s.anchor,n.title,s.classification,n.content_hash,s.body,s.heading,v.embedding

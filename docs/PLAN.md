@@ -107,6 +107,8 @@ Ordinary notes in the playbooks collection cannot be added or superseded through
 
 Note-event cursors retain skipped events so that later access changes and later as-of times can reveal them. New cursors retain durable signals outside the caller's scope for later access changes. Cursors created by earlier versions may have discarded those signals and must be restarted to recover them. Note events record their visibility scope at indexing time; a scope or approval change receives a new sequence so it can be delivered once to eligible callers. New cursors retain per-scope watermarks, allowing wider access to recover earlier events without listing every inaccessible ID.
 
+A cursor grows only with signals scheduled for later that the caller is allowed to see; its deferred set is encoded as range pairs or, once sparse, as a compact bitmap, whichever serializes smaller. Expect low single-digit KB of JSON for a few thousand sparse deferred signals in a single scope; a decoded bitmap larger than 1 MiB is rejected as an invalid cursor. A design that stores the deferred set server-side instead of in the cursor is a future option if this bound ever proves too small.
+
 | Tier | Intended gate |
 | --- | --- |
 | Working | Run-scoped working memory. |

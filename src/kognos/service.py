@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import base64
 from bisect import bisect_right
+from functools import lru_cache
 import json
 import math
 import re
@@ -84,6 +85,11 @@ def _validate_ranges(ranges, after):
     return ranges
 
 
+@lru_cache(maxsize=64)
+def _decode_bits(bits):
+    return base64.urlsafe_b64decode(bits.encode())
+
+
 def _copy_ranges(ranges):
     return dict(ranges) if isinstance(ranges, dict) else [pair[:] for pair in ranges]
 
@@ -94,7 +100,7 @@ def _in_ranges(value, ranges):
         if idx < 0:
             return False
         byte_index, bit_index = divmod(idx, 8)
-        raw = base64.urlsafe_b64decode(ranges["bits"].encode())
+        raw = _decode_bits(ranges["bits"])
         if byte_index >= len(raw):
             return False
         return bool(raw[byte_index] & (1 << bit_index))
@@ -422,9 +428,12 @@ class FirmBrainService:
             else:
                 deferred.add(event["seq"])
             if scoped_notes and scope:
-                note_scopes[key] = [max(scope_after, event["seq"]), _ranges(deferred)]
+                note_scopes[key] = [max(scope_after, event["seq"]), scope_ranges]
             else:
                 scan_notes = max(scan_notes, event["seq"])
+        for key, deferred in note_deferred.items():
+            if key in note_scopes:
+                note_scopes[key] = [note_scopes[key][0], _ranges(deferred)]
         note_take = min(len(legacy), limit)
         page = legacy[:note_take]
         note_after = scan_notes
@@ -486,7 +495,10 @@ class FirmBrainService:
                 else:
                     visible.append(signal)
                     deferred.discard(sid)
-                scopes[key] = [max(after, sid), _ranges(deferred)]
+                scopes[key] = [max(after, sid), ranges_for_scope]
+            for key, deferred in deferred_by_scope.items():
+                if key in scopes:
+                    scopes[key] = [scopes[key][0], _ranges(deferred)]
             state = {"after": 0, "pending": [], "scopes": scopes}
             next_cursor = "v2:" + base64.urlsafe_b64encode(json.dumps(state, separators=(",", ":")).encode()).decode()
             return {"signals": visible, "next_cursor": next_cursor, "cursor": next_cursor, "has_more": has_more}

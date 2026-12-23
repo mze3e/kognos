@@ -87,6 +87,7 @@ class SqliteIndex:
         CREATE TABLE IF NOT EXISTS signals (id INTEGER PRIMARY KEY AUTOINCREMENT, event_type TEXT NOT NULL, payload TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS note_events (seq INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL, field TEXT NOT NULL, timestamp TEXT NOT NULL, UNIQUE(note_id, field, timestamp));
         CREATE TABLE IF NOT EXISTS note_events_v2 (seq INTEGER PRIMARY KEY AUTOINCREMENT, note_id TEXT NOT NULL, field TEXT NOT NULL, timestamp TEXT NOT NULL, scope TEXT);
+        CREATE INDEX IF NOT EXISTS note_events_v2_key ON note_events_v2(note_id, field, timestamp, seq);
         CREATE TABLE IF NOT EXISTS proposals (proposal_id TEXT PRIMARY KEY, caller_id TEXT, kind TEXT, payload TEXT, created_at TEXT);
         """)
         columns = {r[1] for r in self.conn.execute("PRAGMA table_info(edges)")}

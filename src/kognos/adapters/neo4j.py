@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import math
+import random
 import re
 import time
 from collections import deque
@@ -69,20 +70,25 @@ class Neo4jIndexBackend:
         self._run('CREATE CONSTRAINT kognos_section_identity IF NOT EXISTS FOR (s:KognosSection) REQUIRE (s.index_id, s.note_id, s.anchor) IS UNIQUE')
         self._run('CREATE CONSTRAINT kognos_meta_identity IF NOT EXISTS FOR (m:KognosMeta) REQUIRE (m.index_id, m.key) IS UNIQUE')
         self._run('DROP CONSTRAINT kognos_note_event_identity IF EXISTS')
+        self._run('CREATE INDEX kognos_note_event_key IF NOT EXISTS FOR (e:KognosNoteEvent) ON (e.index_id, e.note_id, e.field)')
 
     def _transaction(self, action):
-        with self.driver.session(database=self.database) as session:
-            tx = session.begin_transaction()
-            self._tx = tx
-            try:
-                result = action()
-                tx.commit()
-                return result
-            except Exception:
-                tx.rollback()
-                raise
-            finally:
-                self._tx = None
+        for attempt in range(8):
+            with self.driver.session(database=self.database) as session:
+                tx = session.begin_transaction()
+                self._tx = tx
+                try:
+                    result = action()
+                    tx.commit()
+                    return result
+                except Exception as exc:
+                    tx.rollback()
+                    retryable = getattr(exc, 'is_retryable', None)
+                    if attempt == 7 or not (callable(retryable) and retryable()):
+                        raise
+                finally:
+                    self._tx = None
+            time.sleep(random.uniform(0, 0.05 * 2 ** attempt))
 
     @staticmethod
     def _vector(vector, dimensions=None):
@@ -196,7 +202,9 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
         p = self._params(filters)
         if p['collections'] == [] or p['zones'] == [] or limit <= 0: return []
         p['limit'] = limit
-        rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note ORDER BY n.note_id', p)
+        rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note, n.expires_at AS expires_at ORDER BY n.note_id', p)
+        # Neo4j 5.26 can return true for expires_at inside properties(n) after an IS NOT NULL test.
+        rows = [{'note': {**r['note'], 'expires_at': r.get('expires_at')} if r.get('expires_at') else r['note']} for r in rows]
         rows = [row for row in rows if self._unexpired(row['note'])][:limit]
         defaults = dict.fromkeys(('valid_from', 'valid_to', 'recorded_at', 'recorded_until',
                                   'retention_date', 'source_ref', 'supersedes', 'content_hash',
@@ -246,11 +254,11 @@ RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS titl
         rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[e:LINKS_TO]->(m:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
 AND e.classification IN $classifications AND ($link_types IS NULL OR e.link_type IN $link_types)
 WITH n, e, m MATCH (n2:KognosNote {index_id: $index_id}) WHERE n2 = m AND n2.indexed = true AND ''' + _SCOPE.replace('n.', 'n2.') + '''
-RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge ORDER BY n.note_id, n2.note_id, e.link_type, e.anchor''', p)
+RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge, n.expires_at AS source_expiry, n2.expires_at AS target_expiry ORDER BY n.note_id, n2.note_id, e.link_type, e.anchor''', p)
         arcs = {}
         for row in rows:
             source, target, edge = row['source'], row['target'], row['edge']
-            if not self._unexpired(source) or not self._unexpired(target):
+            if not self._unexpired({'expires_at': row.get('source_expiry') or source.get('expires_at')}) or not self._unexpired({'expires_at': row.get('target_expiry') or target.get('expires_at')}):
                 continue
             e = dict(source_id=source['note_id'], target_id=target['note_id'], relation=edge['link_type'], classification=edge['classification'], anchor=edge['anchor'])
             if direction in ('out', 'both'): arcs.setdefault(source['note_id'], []).append((target['note_id'], e, source))
