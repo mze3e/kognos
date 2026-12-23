@@ -352,11 +352,13 @@ class PostgresAgeIndexBackend:
         for table in ('kognos_vectors','kognos_edges','kognos_sections','kognos_notes','kognos_meta','kognos_end_records'):
             self._execute(f'DELETE FROM {table} WHERE graph_name = %s', (self.graph_name,))
         self._cypher('MATCH (n:Note) DETACH DELETE n RETURN count(*)')
-        for note in notes: self._index_note(note)
         self.sync_end_records(records)
+        self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s)", (self.graph_name, 'vault_root', str(root)))
+        # Finish the other row writes before the feed lock, in the same order as sync_vault,
+        # so a closing note on another connection cannot deadlock against this rebuild.
+        for note in notes: self._index_note(note)
         for event in records:
             self._emit_closure_signal(event)
-        self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s)", (self.graph_name, 'vault_root', str(root)))
         return len(notes)
 
     def health(self):
@@ -383,6 +385,9 @@ class PostgresAgeIndexBackend:
 
     def _lock_feed(self):
         # Serialize id assignment and commit order, so a cursor never passes an uncommitted id.
+        if getattr(self.conn, "autocommit", False):
+            # Otherwise the lock ends with its own statement; the caller's _commit() closes this.
+            self._execute("BEGIN")
         self._execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.graph_name + ':note_events',))
 
     def _record_note_events(self, note):
@@ -568,17 +573,18 @@ class PostgresAgeIndexBackend:
                 else:
                     self._index_note(note)
                     summary['updated' if note_id in existing else 'added'] += 1
-            if not ledger_conflict:
-                from kognos.signals import closure_signals_by_note
-                closures = closure_signals_by_note(self.list_signals(0, 2**31-1)) if records else {}
-                for event in records:
-                    self._emit_closure_signal(event, closures)
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
             meta_rows = [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]
             if not ledger_conflict:
                 meta_rows.append(('parser_version', '6'))
             for key, value in meta_rows:
                 self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name,key,value))
+            # Take the feed lock after the metadata rows, in the same order as index_note.
+            if not ledger_conflict:
+                from kognos.signals import closure_signals_by_note
+                closures = closure_signals_by_note(self.list_signals(0, 2**31-1)) if records else {}
+                for event in records:
+                    self._emit_closure_signal(event, closures)
             self.sync_note_events()
             self._commit()
         except Exception:

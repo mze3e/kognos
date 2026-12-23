@@ -82,7 +82,10 @@ class Neo4jIndexBackend:
                     tx.commit()
                     return result
                 except Exception as exc:
-                    tx.rollback()
+                    try:
+                        tx.rollback()
+                    except Exception:
+                        pass  # The driver can raise here after a failed query; keep the original error.
                     retryable = getattr(exc, 'is_retryable', None)
                     if attempt == 7 or not (callable(retryable) and retryable()):
                         raise
