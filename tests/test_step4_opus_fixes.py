@@ -267,3 +267,146 @@ def test_clearing_all_vectors_removes_model_signature(setup):
     assert index.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
     index.remove_note('a')
     assert not index.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
+
+
+def test_grep_rejects_grouping_that_backtracks_without_quantifiers(setup):
+    from kognos.service import FirmBrainService
+    _, index, caller = setup
+    service = FirmBrainService(index)
+    for expression in ["(.|)" * 22 + "#", "(foo|bar)", "(?=a)", r"\("]:
+        with pytest.raises(ValueError, match="Unsafe grep expression"):
+            service.get_passage(caller, "*", mode="grep", query=expression)
+    # Alternation and character classes without groups stay available.
+    assert service.get_passage(caller, "*", mode="grep", query="[Pp]olicy|password")["matches"]
+
+
+def test_context_pack_bounds_search_text(setup):
+    from kognos.service import FirmBrainService
+    _, index, caller = setup
+    service = FirmBrainService(index)
+    once = service.get_context_pack(caller, "policy")
+    repeated = service.get_context_pack(caller, "policy POLICY " * 200)
+    assert [p["anchor"] for p in repeated["passages"]] == [p["anchor"] for p in once["passages"]]
+    statements = []
+    index.conn.set_trace_callback(statements.append)
+    service.get_context_pack(caller, "policy POLICY " * 200)
+    index.conn.set_trace_callback(None)
+    match = [s for s in statements if "MATCH" in s]
+    assert match and all(s.lower().count('"policy"') == 1 for s in match)
+    for arguments in ({"purpose": "x" * 4097}, {"purpose": "x", "query": "x" * 4097}, {"purpose": "x", "entity": ["x"]}, {"purpose": 5}):
+        with pytest.raises(ValueError):
+            service.get_context_pack(caller, **arguments)
+
+
+def test_grep_rejects_non_string_query(setup):
+    from kognos.service import FirmBrainService
+    _, index, caller = setup
+    service = FirmBrainService(index)
+    for query in (["(a)"], {"a": 1}, 5, True):
+        with pytest.raises(ValueError):
+            service.get_passage(caller, "*", mode="grep", query=query)
+
+
+def test_vault_parsing_stays_linear_on_hostile_text():
+    import time
+    from kognos.models import NoteFrontMatter
+    from kognos.vault import extract_links, parse_front_matter, parse_sections
+    started = time.monotonic()
+    assert parse_sections("# a" + " " * 100_000 + "b", NoteFrontMatter())[0].heading.endswith("b")
+    for body in ("a" * 200_000, "[[" * 100_000, "[[a|" * 50_000, "[[a" * 50_000 + "]", "a::" + " " * 100_000 + "[[x]]"):
+        extract_links(body, "n")
+    parse_front_matter("---\ntags: [" + "a," * 100_000 + "a]\n---\n")
+    assert time.monotonic() - started < 10
+
+
+def test_search_terms_are_capped_after_tokenizer_folding():
+    from kognos.index import MAX_SEARCH_TERMS, search_terms
+    accented = " ".join(a + b + c for a in "tťţṫ" for b in "hĥḧḣȟ" for c in "eéèêëēėęě")
+    assert len(search_terms(accented)) == MAX_SEARCH_TERMS
+    assert search_terms("Straße strasse STRASSE") == ["Straße", "strasse"]
+
+
+def test_front_matter_nesting_is_bounded():
+    from kognos.vault import parse_front_matter
+    assert parse_front_matter("---\ntags: [ [ [a] ], b]\n---\n")[0]["tags"] == [[["a"]], "b"]
+    with pytest.raises(ValueError, match="nested too deeply"):
+        parse_front_matter("---\ntags: " + "[ " * 1000 + "a" + " ]" * 1000 + "\n---\n")
+    with pytest.raises(ValueError, match="too complex"):
+        parse_front_matter('---\ntitle: "a"+' + "-" * 100_000 + '"b"\n---\n')
+
+
+def test_repeated_headings_and_protected_spans_stay_linear():
+    import time
+    from kognos.ingestion import _inline_spans
+    from kognos.models import NoteFrontMatter
+    from kognos.vault import parse_sections
+    started = time.monotonic()
+    sections = parse_sections("# a-2\n" + "# a\n" * 20_000, NoteFrontMatter())
+    assert [s.anchor for s in sections[:4]] == ["a-2", "a", "a-3", "a-4"]
+    assert len({s.anchor for s in sections}) == 20_001
+    for text in ("[[" * 100_000, "`" * 200_000 + "a", "` `` " * 40_000):
+        _inline_spans(text)
+    assert time.monotonic() - started < 10
+
+
+def test_unparseable_stored_note_is_hidden_and_reported(tmp_path, monkeypatch):
+    from kognos import vault
+    from kognos.index import SqliteIndex
+    from kognos.models import CatalogFilter
+    root = tmp_path / "vault"
+    root.mkdir()
+    front = "---\nclassification: public\ncollection: docs\nzones: [a]\napproval_status: approved\n"
+    (root / "good.md").write_text(front + "---\nfine\n")
+    (root / "deep.md").write_text(front + "tags: [ [ [ [ [ x ] ] ] ] ]\n---\nold\n")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        # Index as an earlier version did: no nesting limit and parser version 6.
+        with monkeypatch.context() as earlier:
+            earlier.setattr(vault, "MAX_LIST_DEPTH", 100)
+            index.sync_vault(root)
+        index.conn.execute("UPDATE metadata SET value='6' WHERE key='parser_version'")
+        index.conn.commit()
+        visible = lambda: [r["note_id"] for r in index.filter_catalog(CatalogFilter(max_classification="public"))]
+        assert visible() == ["good"]
+        assert [f["path"] for f in index.sync_vault(root)["failed"]] == ["deep.md"]
+        assert visible() == ["good"]
+    finally:
+        index.close()
+
+
+def test_search_terms_keep_non_ascii_spellings_apart():
+    from kognos.index import search_terms
+    assert search_terms("\u1ca0 \u10d0 Policy POLICY") == ["\u1ca0", "\u10d0", "Policy"]
+
+
+def test_failed_reparse_keeps_unchanged_notes_and_retries(tmp_path):
+    from kognos.embeddings import HashEmbeddingProvider
+    from kognos.index import PARSER_VERSION, SqliteIndex
+
+    class Flaky(HashEmbeddingProvider):
+        down = False
+
+        def embed_texts(self, texts):
+            if self.down:
+                raise RuntimeError("provider unavailable")
+            return super().embed_texts(texts)
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "a.md").write_text("---\nclassification: public\napproval_status: approved\n---\nbody\n")
+    provider = Flaky(4)
+    index = SqliteIndex(tmp_path / "db", embedding_provider=provider)
+    try:
+        index.sync_vault(root)
+        index.conn.execute("UPDATE metadata SET value='6' WHERE key='parser_version'")
+        index.conn.commit()
+        version = lambda: index.conn.execute("SELECT value FROM metadata WHERE key='parser_version'").fetchone()[0]
+        count = lambda table: index.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        provider.down = True
+        assert [f["path"] for f in index.sync_vault(root)["failed"]] == ["a.md"]
+        assert (count("notes"), count("vectors"), version()) == (1, 1, "6")
+        provider.down = False
+        assert index.sync_vault(root)["updated"] == 1
+        assert (count("notes"), count("vectors"), version()) == (1, 1, PARSER_VERSION)
+    finally:
+        index.close()

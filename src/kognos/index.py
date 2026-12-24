@@ -16,7 +16,7 @@ from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
 from .vault import _instant, load_note, vault_paths, extract_links, read_end_records, current_note_events
 
-PARSER_VERSION = "6"
+PARSER_VERSION = "7"
 
 
 def check_fts5_available() -> bool:
@@ -26,6 +26,23 @@ def check_fts5_available() -> bool:
         return True
     except sqlite3.Error:
         return False
+
+
+MAX_SEARCH_TERMS = 64
+
+
+def search_terms(query: str) -> list[str]:
+    """Return the first distinct words of a text query.
+
+    Ranking cost grows with the square of the term count once a tokenizer folds
+    different spellings together, so the count is capped as well as de-duplicated.
+    """
+    # Keep the caller's spelling: SQLite cannot fold every letter Python lowercases.
+    terms: dict[str, str] = {}
+    for token in re.findall(r"\w+", query, re.UNICODE):
+        # Only ASCII case is certainly folded alike by Python and SQLite.
+        terms.setdefault(token.lower() if token.isascii() else token, token)
+    return list(terms.values())[:MAX_SEARCH_TERMS]
 
 
 class IndexBackend(Protocol):
@@ -387,6 +404,8 @@ class SqliteIndex:
         paths = {p.relative_to(root).with_suffix("").as_posix(): p for p in vault_paths(root)}
         existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
         summary = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0, "failed": []}
+        model_changed = bool(self.embedding_provider and model_row and model_row[0] != self._embedding_signature())
+        refresh_failed = False
         with self.conn:
             ledger_conflict = end_records is None
             if not ledger_conflict:
@@ -429,6 +448,7 @@ class SqliteIndex:
                         summary["unchanged"] += 1
                     continue
                 old = existing.get(note_id)
+                refresh_only = False
                 try:
                     data = path.read_bytes()
                     stat = path.stat()
@@ -442,6 +462,8 @@ class SqliteIndex:
                         self._record_file(note_id, stat, data)
                         continue
                     note = load_note(path, root, data=data)
+                    # Same bytes that still parse: only the parser version moved on.
+                    refresh_only = bool(reparse and old and old["file_hash"] == digest and not model_changed)
                     preserved = []
                     if old and old["file_hash"] == digest and not self.embedding_provider and not model_row:
                         preserved = [tuple(row) for row in self.conn.execute("SELECT note_id, anchor, embedding_json, norm FROM vectors WHERE note_id=?", (note_id,))]
@@ -458,7 +480,10 @@ class SqliteIndex:
                         raise
                     summary["updated" if old else "added"] += 1
                 except Exception as exc:
-                    self._remove(note_id)
+                    if refresh_only:
+                        refresh_failed = True  # Keep the entry and retry on the next sync.
+                    else:
+                        self._remove(note_id)
                     summary["failed"].append({"path": path.relative_to(root).as_posix(), "error": str(exc)})
             if not ledger_conflict:
                 from .signals import closure_signals_by_note
@@ -473,7 +498,7 @@ class SqliteIndex:
             if not self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
                 self.conn.execute("DELETE FROM metadata WHERE key='embedding_model'")
             meta_rows = [("vault_root", str(root)), ("last_indexed_at", datetime.now(timezone.utc).isoformat()), ("last_sync_summary", json.dumps(summary))]
-            if not ledger_conflict:
+            if not ledger_conflict and not refresh_failed:
                 meta_rows.append(("parser_version", PARSER_VERSION))
             for key, value in meta_rows:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))
@@ -500,7 +525,10 @@ class SqliteIndex:
             if f.ontology_class and d["ontology_class"] != f.ontology_class: continue
             if f.owner and d["owner"] != f.owner: continue
             from .vault import parse_front_matter
-            extra = parse_front_matter(d["raw_text"])[0]
+            try:
+                extra = parse_front_matter(d["raw_text"])[0]
+            except ValueError:
+                continue  # Hide a note that no longer parses; do not fail the whole read.
             expiry = extra.get("expires_at")
             try:
                 if extra.get("run_id") and not expiry and not extra.get("source_ref") and not extra.get("verifier") and not extra.get("knowledge_lead_approval"): continue
@@ -537,7 +565,7 @@ class SqliteIndex:
         return result
 
     def search_text(self, query: str, *, limit: int = 10, filters: CatalogFilter | None = None) -> list[SearchHit]:
-        tokens = re.findall(r"\w+", query, re.UNICODE)
+        tokens = search_terms(query)
         if not tokens or limit <= 0: return []
         eligible = self._eligible_sections(filters)
         if not eligible: return []

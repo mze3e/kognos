@@ -10,6 +10,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..index import PARSER_VERSION, search_terms
 from ..models import CatalogFilter, NeighbourHit, SearchHit, classification_at_most
 from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records
 
@@ -259,7 +260,10 @@ class PostgresAgeIndexBackend:
             if closure and (_instant(f.as_of_recorded) if f.as_of_recorded else now) >= _instant(closure['recorded_until']):
                 if not d['valid_to'] or _instant(closure['valid_to']) < _instant(d['valid_to']): d['valid_to'] = closure['valid_to']
             from ..vault import parse_front_matter
-            extra = parse_front_matter(d['raw_text'])[0]
+            try:
+                extra = parse_front_matter(d['raw_text'])[0]
+            except ValueError:
+                continue  # Hide a note that no longer parses; do not fail the whole read.
             expiry = extra.get('expires_at')
             try:
                 if extra.get('run_id') and not expiry and not extra.get('source_ref') and not extra.get('verifier') and not extra.get('knowledge_lead_approval'): continue
@@ -284,7 +288,8 @@ class PostgresAgeIndexBackend:
 
     def search_text(self, query, filters=None, limit=10):
         if not re.findall(r'\w+', query) or limit <= 0 or (filters and (filters.collections == [] or filters.zones == [])): return []
-        rows = self._execute("SELECT n.note_id,n.path,s.anchor,n.title,s.classification,n.content_hash,s.body,ts_rank(to_tsvector('simple', coalesce(n.title,'') || ' ' || coalesce(s.heading,'') || ' ' || coalesce(s.body,'')), to_tsquery('simple', %s)) AS score FROM kognos_notes n JOIN kognos_sections s ON s.graph_name=n.graph_name AND s.note_id=n.note_id WHERE n.graph_name = %s AND to_tsvector('simple', coalesce(n.title,'') || ' ' || coalesce(s.heading,'') || ' ' || coalesce(s.body,'')) @@ to_tsquery('simple', %s) ORDER BY score DESC,n.note_id,s.anchor", (' | '.join(re.findall(r'\w+', query.lower())), self.graph_name, ' | '.join(re.findall(r'\w+', query.lower())))).fetchall()
+        expression = ' | '.join(search_terms(query.lower()))
+        rows = self._execute("SELECT n.note_id,n.path,s.anchor,n.title,s.classification,n.content_hash,s.body,ts_rank(to_tsvector('simple', coalesce(n.title,'') || ' ' || coalesce(s.heading,'') || ' ' || coalesce(s.body,'')), to_tsquery('simple', %s)) AS score FROM kognos_notes n JOIN kognos_sections s ON s.graph_name=n.graph_name AND s.note_id=n.note_id WHERE n.graph_name = %s AND to_tsvector('simple', coalesce(n.title,'') || ' ' || coalesce(s.heading,'') || ' ' || coalesce(s.body,'')) @@ to_tsquery('simple', %s) ORDER BY score DESC,n.note_id,s.anchor", (expression, self.graph_name, expression)).fetchall()
         return self._hits(rows, filters, limit)
 
     def search_vector(self, vector, filters=None, limit=10, min_score=0.0, model_signature=None):
@@ -577,7 +582,7 @@ class PostgresAgeIndexBackend:
                     self._remove_note(note_id)
                     summary['failed'].append({'path': path.relative_to(root).as_posix(), 'error': str(exc)})
                     continue
-                if existing.get(note_id) == note.content_hash and meta.get('parser_version') == '6':
+                if existing.get(note_id) == note.content_hash and meta.get('parser_version') == PARSER_VERSION:
                     summary['unchanged'] += 1
                 else:
                     self._index_note(note)
@@ -585,7 +590,7 @@ class PostgresAgeIndexBackend:
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
             meta_rows = [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]
             if not ledger_conflict:
-                meta_rows.append(('parser_version', '6'))
+                meta_rows.append(('parser_version', PARSER_VERSION))
             for key, value in meta_rows:
                 self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name,key,value))
             # Take the feed lock after the metadata rows, in the same order as index_note.

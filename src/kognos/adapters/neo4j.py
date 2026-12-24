@@ -11,8 +11,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from ..index import PARSER_VERSION, search_terms
 from ..models import CLASSIFICATIONS, CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records
+from ..vault import _instant, extract_links, load_note, parse_front_matter, vault_paths, read_end_records
 
 
 # All values, including authorization parameters, are supplied separately to Cypher.
@@ -30,6 +31,14 @@ AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_
 
 
 class Neo4jIndexBackend:
+    @staticmethod
+    def _parses(note):
+        try:
+            parse_front_matter(note.get('raw_text') or '')
+        except ValueError:
+            return False
+        return True
+
     @staticmethod
     def _unexpired(note):
         expiry = note.get('expires_at')
@@ -208,7 +217,7 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
         rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note, n.expires_at AS expires_at ORDER BY n.note_id', p)
         # Neo4j 5.26 can return true for expires_at inside properties(n) after an IS NOT NULL test.
         rows = [{'note': {**r['note'], 'expires_at': r.get('expires_at')} if r.get('expires_at') else r['note']} for r in rows]
-        rows = [row for row in rows if self._unexpired(row['note'])][:limit]
+        rows = [row for row in rows if self._unexpired(row['note']) and self._parses(row['note'])][:limit]
         defaults = dict.fromkeys(('valid_from', 'valid_to', 'recorded_at', 'recorded_until',
                                   'retention_date', 'source_ref', 'supersedes', 'content_hash',
                                   'playbook_key', 'version', 'published_at', 'owner',
@@ -218,7 +227,7 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
     def search_text(self, query, filters=None, limit=10):
         p = self._params(filters)
         if not query.strip() or limit <= 0 or p['collections'] == [] or p['zones'] == []: return []
-        p.update(terms=re.findall(r'\w+', query.lower()), limit=limit)
+        p.update(terms=search_terms(query.lower()), limit=limit)
         rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[:HAS_SECTION]->(s:KognosSection {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
 AND s.classification IN $classifications AND any(term IN $terms WHERE toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')) CONTAINS term)
 RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, n.expires_at AS expires_at, reduce(score = 0, term IN $terms | score + size(split(toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')), term)) - 1) * 1.0 AS score ORDER BY score DESC, note_id, anchor''', p)
@@ -496,7 +505,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
                     self.remove_note(note_id)
                     summary['failed'].append({'path': path.relative_to(root).as_posix(), 'error': str(exc)})
                     continue
-                if existing.get(note_id) == note.content_hash and meta.get('parser_version') == '6': summary['unchanged'] += 1
+                if existing.get(note_id) == note.content_hash and meta.get('parser_version') == PARSER_VERSION: summary['unchanged'] += 1
                 else:
                     self.index_note(note); summary['updated' if note_id in existing else 'added'] += 1
             if not ledger_conflict:
@@ -507,7 +516,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             summary['duration_ms'] = round((time.perf_counter() - start) * 1000, 3)
             meta_rows = [('vault_root', str(root)), ('last_indexed_at', datetime.now(timezone.utc).isoformat()), ('last_sync_summary', json.dumps(summary))]
             if not ledger_conflict:
-                meta_rows.append(('parser_version', '6'))
+                meta_rows.append(('parser_version', PARSER_VERSION))
             for key, value in meta_rows:
                 self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': key, 'value': value})
             self.sync_note_events()
