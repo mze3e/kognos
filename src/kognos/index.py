@@ -16,7 +16,7 @@ from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
 from .vault import _instant, load_note, vault_paths, extract_links, read_end_records, current_note_events
 
-PARSER_VERSION = "6"
+PARSER_VERSION = "7"
 
 
 def check_fts5_available() -> bool:
@@ -37,7 +37,11 @@ def search_terms(query: str) -> list[str]:
     Ranking cost grows with the square of the term count once a tokenizer folds
     different spellings together, so the count is capped as well as de-duplicated.
     """
-    return list(dict.fromkeys(t.lower() for t in re.findall(r"\w+", query, re.UNICODE)))[:MAX_SEARCH_TERMS]
+    # Keep the caller's spelling: SQLite cannot fold every letter Python lowercases.
+    terms: dict[str, str] = {}
+    for token in re.findall(r"\w+", query, re.UNICODE):
+        terms.setdefault(token.lower(), token)
+    return list(terms.values())[:MAX_SEARCH_TERMS]
 
 
 class IndexBackend(Protocol):
@@ -512,7 +516,10 @@ class SqliteIndex:
             if f.ontology_class and d["ontology_class"] != f.ontology_class: continue
             if f.owner and d["owner"] != f.owner: continue
             from .vault import parse_front_matter
-            extra = parse_front_matter(d["raw_text"])[0]
+            try:
+                extra = parse_front_matter(d["raw_text"])[0]
+            except ValueError:
+                continue  # Hide a note that no longer parses; do not fail the whole read.
             expiry = extra.get("expires_at")
             try:
                 if extra.get("run_id") and not expiry and not extra.get("source_ref") and not extra.get("verifier") and not extra.get("knowledge_lead_approval"): continue

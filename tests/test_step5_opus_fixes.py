@@ -1804,14 +1804,16 @@ def test_alternating_due_and_current_signals_keep_cursor_bounded(tmp_path):
     try:
         service = FirmBrainService(index)
         caller = _caller()
-        due = (datetime.now(timezone.utc) + timedelta(seconds=1)).isoformat()
+        # Far enough ahead that a slow machine finishes emitting before it is due.
+        due_at = datetime.now(timezone.utc) + timedelta(seconds=5)
+        due = due_at.isoformat()
         for i in range(500):
             service.emit_signal(caller, f"due{i}", {"i": i}, "policies", ["advisory"], occurred_at=due)
             service.emit_signal(caller, f"now{i}", {"i": i}, "policies", ["advisory"])
         first = service.list_signals_since(caller, limit=1000)
         assert len(first["signals"]) == 500
         assert len(first["cursor"]) < 1000
-        time.sleep(1.2)
+        time.sleep(max(0, (due_at - datetime.now(timezone.utc)).total_seconds()) + 0.2)
         seen = {item["event_type"] for item in first["signals"]}
         cursor = first["next_cursor"]
         for _ in range(20):

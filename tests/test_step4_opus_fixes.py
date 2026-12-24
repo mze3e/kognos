@@ -323,7 +323,7 @@ def test_search_terms_are_capped_after_tokenizer_folding():
     from kognos.index import MAX_SEARCH_TERMS, search_terms
     accented = " ".join(a + b + c for a in "tťţṫ" for b in "hĥḧḣȟ" for c in "eéèêëēėęě")
     assert len(search_terms(accented)) == MAX_SEARCH_TERMS
-    assert search_terms("Straße strasse STRASSE") == ["straße", "strasse"]
+    assert search_terms("Straße strasse STRASSE") == ["Straße", "strasse"]
 
 
 def test_front_matter_nesting_is_bounded():
@@ -347,3 +347,28 @@ def test_repeated_headings_and_protected_spans_stay_linear():
     for text in ("[[" * 100_000, "`" * 200_000 + "a", "` `` " * 40_000):
         _inline_spans(text)
     assert time.monotonic() - started < 10
+
+
+def test_unparseable_stored_note_is_hidden_and_reported(tmp_path, monkeypatch):
+    from kognos import vault
+    from kognos.index import SqliteIndex
+    from kognos.models import CatalogFilter
+    root = tmp_path / "vault"
+    root.mkdir()
+    front = "---\nclassification: public\ncollection: docs\nzones: [a]\napproval_status: approved\n"
+    (root / "good.md").write_text(front + "---\nfine\n")
+    (root / "deep.md").write_text(front + "tags: [ [ [ [ [ x ] ] ] ] ]\n---\nold\n")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        # Index as an earlier version did: no nesting limit and parser version 6.
+        with monkeypatch.context() as earlier:
+            earlier.setattr(vault, "MAX_LIST_DEPTH", 100)
+            index.sync_vault(root)
+        index.conn.execute("UPDATE metadata SET value='6' WHERE key='parser_version'")
+        index.conn.commit()
+        visible = lambda: [r["note_id"] for r in index.filter_catalog(CatalogFilter(max_classification="public"))]
+        assert visible() == ["good"]
+        assert [f["path"] for f in index.sync_vault(root)["failed"]] == ["deep.md"]
+        assert visible() == ["good"]
+    finally:
+        index.close()
