@@ -632,8 +632,13 @@ class FirmBrainService:
                     self.index.index_note(note)
                 except Exception:
                     # Left in place, the next sync would serve a publication that failed.
-                    if created and self._playbooks().get((item["key"], item["version"]), {}).get("status") != "published":
-                        path.unlink(missing_ok=True)
+                    if created:
+                        try:
+                            published = self._playbooks().get((item["key"], item["version"]), {}).get("status") == "published"
+                        except Exception:
+                            published = False  # The store is down too; fail closed.
+                        if not published:
+                            path.unlink(missing_ok=True)
                     raise
                 item = {**item, "content_hash": note.content_hash, "citation": {"note_id": note.note_id, "path": str(note.path), "content_hash": note.content_hash, "source_ref": note.front_matter.source_ref}}
         if item["status"] == "published" and self._playbooks().get((item["key"], item["version"]), {}).get("status") != "review":

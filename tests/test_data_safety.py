@@ -185,6 +185,24 @@ def test_a_publication_that_cannot_be_indexed_is_not_served_after_a_sync(tmp_pat
         index.close()
 
 
+def test_an_unindexed_publication_is_removed_even_if_the_store_is_down(tmp_path, monkeypatch):
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    try:
+        def outage(note):
+            def down(*args):
+                raise RuntimeError("store down")
+
+            monkeypatch.setattr(index, "list_signals", down)
+            raise RuntimeError("index down")
+
+        monkeypatch.setattr(index, "index_note", outage)
+        with pytest.raises(RuntimeError, match="index down"):
+            service.publish_playbook(reviewer, "guide", "1")
+        assert list((root / "playbooks").glob("*.md")) == []
+    finally:
+        index.close()
+
+
 @pytest.mark.parametrize("change", [
     ("approver: ", "approver: \"author\" #"),
     ("published_at: ", "published_at: \"3026-01-01\" #"),
