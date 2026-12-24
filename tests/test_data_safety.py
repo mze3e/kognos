@@ -166,6 +166,108 @@ def test_an_edited_file_at_the_playbook_path_is_left_alone(tmp_path, monkeypatch
         index.close()
 
 
+def test_a_publication_that_cannot_be_indexed_is_not_served_after_a_sync(tmp_path, monkeypatch):
+    from kognos.service import NotFoundError
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    try:
+        def down(_):
+            raise RuntimeError("provider down")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(index, "index_note", down)
+            with pytest.raises(RuntimeError):
+                service.publish_playbook(reviewer, "guide", "1")
+        index.sync_vault(root)
+        with pytest.raises(NotFoundError):
+            service.get_playbook(reviewer, "guide")
+        assert service.publish_playbook(reviewer, "guide", "1")["status"] == "published"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("change", [
+    ("approver: ", "approver: \"author\" #"),
+    ("published_at: ", "published_at: \"3026-01-01\" #"),
+])
+def test_a_retry_takes_no_approval_details_it_cannot_confirm(tmp_path, monkeypatch, change):
+    import re
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    try:
+        _fail_next_signal(monkeypatch, index, Crash())
+        with pytest.raises(Crash):
+            service.publish_playbook(reviewer, "guide", "1")
+        path = next((root / "playbooks").glob("*.md"))
+        key = change[0]
+        value = "\"author\"" if key.startswith("approver") else "\"3026-01-01T00:00:00+00:00\""
+        path.write_text(re.sub(f"(?m)^{key}.*$", key + value, path.read_text()))
+        with pytest.raises(ValueError, match="different playbook file"):
+            service.publish_playbook(reviewer, "guide", "1")
+        assert service._playbooks()[("guide", "1")]["status"] == "review"
+    finally:
+        index.close()
+
+
+def test_closure_waits_when_the_lock_also_blocks_reads(tmp_path, monkeypatch):
+    import sqlite3
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        record, read, locked = index.record_end_record, index.get_end_record, {"writes": 1, "reads": 0}
+
+        def busy():
+            raise sqlite3.OperationalError("database is locked")
+
+        def write(*args):
+            if locked["writes"]:
+                locked["writes"], locked["reads"] = 0, 1
+                busy()
+            return record(*args)
+
+        def get(note_id):
+            if locked["reads"]:
+                locked["reads"] = 0
+                busy()
+            return read(note_id)
+
+        monkeypatch.setattr(index, "record_end_record", write)
+        monkeypatch.setattr(index, "get_end_record", get)
+        event = FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        assert read("a") == event
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_failure_after_a_sync_imported_the_closure_keeps_it(tmp_path, monkeypatch, kind):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        import kognos.vault
+        publish = kognos.vault.publish_file
+
+        def fails_after_sync(temporary, path):
+            if path.name != "a2.md":
+                return publish(temporary, path)
+            index.sync_vault(root)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(kognos.vault, "publish_file", fails_after_sync)
+        with pytest.raises(OSError):
+            FirmBrainService(index, gate=ALLOW).append_end_record(
+                _caller(), root, "a", supersedes_payload={"note_id": "a2", "body": "new"})
+        assert [e["note_id"] for e in read_end_records(root)] == ["a"]
+        index.sync_vault(root)
+        assert index.get_end_record("a")
+    finally:
+        index.close()
+
+
 def test_a_draft_does_not_hide_a_playbook_published_in_the_vault(tmp_path):
     root = tmp_path / "vault"
     root.mkdir()

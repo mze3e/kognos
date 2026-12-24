@@ -625,21 +625,27 @@ class FirmBrainService:
                 except FileExistsError:
                     item = self._adopt_publication(path, root, item, raw)
                     created = False
-                note = load_note(path, root)
-                if note.front_matter.collection != item["collection"] or set(note.front_matter.zones) != set(item["zones"]) or note.front_matter.classification != item["classification"] or note.front_matter.playbook_key != item["key"] or str(note.front_matter.version) != str(item["version"]):
-                    if created:
+                try:
+                    note = load_note(path, root)
+                    if note.front_matter.collection != item["collection"] or set(note.front_matter.zones) != set(item["zones"]) or note.front_matter.classification != item["classification"] or note.front_matter.playbook_key != item["key"] or str(note.front_matter.version) != str(item["version"]):
+                        raise ValueError("Published playbook metadata changed")
+                    self.index.index_note(note)
+                except Exception:
+                    # Left in place, the next sync would serve a publication that failed.
+                    if created and self._playbooks().get((item["key"], item["version"]), {}).get("status") != "published":
                         path.unlink(missing_ok=True)
-                    raise ValueError("Published playbook metadata changed")
-                # A failure from here on keeps the file, and publishing again adopts it.
-                self.index.index_note(note)
+                    raise
                 item = {**item, "content_hash": note.content_hash, "citation": {"note_id": note.note_id, "path": str(note.path), "content_hash": note.content_hash, "source_ref": note.front_matter.source_ref}}
+        if item["status"] == "published" and self._playbooks().get((item["key"], item["version"]), {}).get("status") != "review":
+            raise ValueError("Playbook version is no longer in review")
         self.index.record_signal("playbook_workflow", {"_kognos_signal": {"collection": item["collection"], "zones": item["zones"], "classification": item["classification"], "approval_status": "draft" if item["status"] in ("draft", "review") else "approved", "occurred_at": item["recorded_at"]}, "data": item})
         return dict(item)
 
     def _adopt_publication(self, path, root, item, raw):
         """Reuse the file left by an interrupted publication of this exact playbook.
 
-        Only who published it and when may differ; both are then taken from the file.
+        Only the publication time may differ, so the approver who wrote the file
+        is the one who can finish publishing it.
         """
         from .vault import load_note
         existing, expected = load_note(path, root), load_note(path, root, data=raw.encode("utf-8"))
@@ -647,14 +653,13 @@ class FirmBrainService:
         def identity(note):
             fields = asdict(note.front_matter)
             fields.pop("published_at")
-            fields["extra"] = {k: v for k, v in fields["extra"].items() if k != "approver"}
             return fields, note.body
 
-        if identity(existing) != identity(expected):
+        published_at = existing.front_matter.published_at
+        if (identity(existing) != identity(expected) or not published_at
+                or not _instant(item["recorded_at"]) <= _instant(published_at) <= _instant(item["published_at"])):
             raise ValueError("A different playbook file already exists for this version")
-        if self._playbooks().get((item["key"], item["version"]), {}).get("status") != "review":
-            raise ValueError("Playbook version is no longer in review")
-        return {**item, "published_at": existing.front_matter.published_at, "approver": existing.front_matter.extra.get("approver")}
+        return {**item, "published_at": published_at}
 
     def _playbook_gate(self, caller, action, item):
         decision = decide(self.gate, action=action, caller=caller, resource=item["key"], tier="institutional", payload=item)
@@ -719,15 +724,25 @@ class FirmBrainService:
                 self.index.record_end_record(event, replacement)
                 return
             except Exception as exc:
+                failure = exc
+            try:
                 # A concurrent sync or rebuild can import the ledger entry before this write.
                 if self.index.get_end_record(event["note_id"]) == event:
                     break
-                # It can also hold SQLite's write lock past one busy timeout.
-                if not attempts_left or not isinstance(exc, sqlite3.OperationalError) or "locked" not in str(exc):
-                    raise
-                time.sleep(0.1)
+            except sqlite3.OperationalError as busy:
+                failure = busy
+            # It can also hold SQLite's lock past one busy timeout.
+            if not attempts_left or not isinstance(failure, sqlite3.OperationalError) or "locked" not in str(failure):
+                raise failure
+            time.sleep(0.1)
         if replacement is not None and self.index.get_note(replacement.note_id) is None:
             self.index.index_note(replacement)
+
+    def _index_holds(self, event):
+        try:
+            return self.index.get_end_record(event["note_id"]) == event
+        except Exception:
+            return False
 
     def _close_published_playbook(self, caller, item, reason):
         from pathlib import Path
@@ -970,6 +985,9 @@ class FirmBrainService:
                     replacement_created = True
                 self._record_closure(event, replacement)
             except Exception:
+                if self._index_holds(event):
+                    replacement_created = False  # The closure stands; keep its files.
+                    raise
                 if replacement_created:
                     replacement_path.unlink(missing_ok=True)
                     replacement_created = False
