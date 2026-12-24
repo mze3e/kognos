@@ -236,7 +236,7 @@ class FirmBrainService:
                 if not sections: raise NotFoundError("Passage unavailable")
             return {"note_id": r["note_id"], "path": r["path"], "content_hash": r["content_hash"], "sections": sections, "body": self._render(sections)}
         if not query: raise ValueError("A grep query is required")
-        if len(query) > 256 or re.search(r"[+*{?]", query):
+        if len(query) > 256 or re.search(r"[+*{?(]", query):
             raise ValueError("Unsafe grep expression")
         try:
             pattern = re.compile(query)

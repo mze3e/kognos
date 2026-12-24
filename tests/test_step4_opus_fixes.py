@@ -267,3 +267,14 @@ def test_clearing_all_vectors_removes_model_signature(setup):
     assert index.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
     index.remove_note('a')
     assert not index.conn.execute("SELECT value FROM metadata WHERE key='embedding_model'").fetchone()
+
+
+def test_grep_rejects_grouping_that_backtracks_without_quantifiers(setup):
+    from kognos.service import FirmBrainService
+    _, index, caller = setup
+    service = FirmBrainService(index)
+    for expression in ["(.|)" * 22 + "#", "(foo|bar)", "(?=a)", r"\("]:
+        with pytest.raises(ValueError, match="Unsafe grep expression"):
+            service.get_passage(caller, "*", mode="grep", query=expression)
+    # Alternation and character classes without groups stay available.
+    assert service.get_passage(caller, "*", mode="grep", query="[Pp]olicy|password")["matches"]
