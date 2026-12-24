@@ -284,7 +284,8 @@ class PostgresAgeIndexBackend:
 
     def search_text(self, query, filters=None, limit=10):
         if not re.findall(r'\w+', query) or limit <= 0 or (filters and (filters.collections == [] or filters.zones == [])): return []
-        rows = self._execute("SELECT n.note_id,n.path,s.anchor,n.title,s.classification,n.content_hash,s.body,ts_rank(to_tsvector('simple', coalesce(n.title,'') || ' ' || coalesce(s.heading,'') || ' ' || coalesce(s.body,'')), to_tsquery('simple', %s)) AS score FROM kognos_notes n JOIN kognos_sections s ON s.graph_name=n.graph_name AND s.note_id=n.note_id WHERE n.graph_name = %s AND to_tsvector('simple', coalesce(n.title,'') || ' ' || coalesce(s.heading,'') || ' ' || coalesce(s.body,'')) @@ to_tsquery('simple', %s) ORDER BY score DESC,n.note_id,s.anchor", (' | '.join(re.findall(r'\w+', query.lower())), self.graph_name, ' | '.join(re.findall(r'\w+', query.lower())))).fetchall()
+        expression = ' | '.join(dict.fromkeys(re.findall(r'\w+', query.lower())))
+        rows = self._execute("SELECT n.note_id,n.path,s.anchor,n.title,s.classification,n.content_hash,s.body,ts_rank(to_tsvector('simple', coalesce(n.title,'') || ' ' || coalesce(s.heading,'') || ' ' || coalesce(s.body,'')), to_tsquery('simple', %s)) AS score FROM kognos_notes n JOIN kognos_sections s ON s.graph_name=n.graph_name AND s.note_id=n.note_id WHERE n.graph_name = %s AND to_tsvector('simple', coalesce(n.title,'') || ' ' || coalesce(s.heading,'') || ' ' || coalesce(s.body,'')) @@ to_tsquery('simple', %s) ORDER BY score DESC,n.note_id,s.anchor", (expression, self.graph_name, expression)).fetchall()
         return self._hits(rows, filters, limit)
 
     def search_vector(self, vector, filters=None, limit=10, min_score=0.0, model_signature=None):

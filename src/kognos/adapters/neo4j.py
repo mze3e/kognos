@@ -218,7 +218,7 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
     def search_text(self, query, filters=None, limit=10):
         p = self._params(filters)
         if not query.strip() or limit <= 0 or p['collections'] == [] or p['zones'] == []: return []
-        p.update(terms=re.findall(r'\w+', query.lower()), limit=limit)
+        p.update(terms=list(dict.fromkeys(re.findall(r'\w+', query.lower()))), limit=limit)
         rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[:HAS_SECTION]->(s:KognosSection {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
 AND s.classification IN $classifications AND any(term IN $terms WHERE toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')) CONTAINS term)
 RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, n.expires_at AS expires_at, reduce(score = 0, term IN $terms | score + size(split(toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')), term)) - 1) * 1.0 AS score ORDER BY score DESC, note_id, anchor''', p)

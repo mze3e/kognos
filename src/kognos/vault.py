@@ -30,6 +30,27 @@ def _uncomment(value: str) -> str:
     return value.strip()
 
 
+def _split_list(text: str) -> list[str]:
+    """Split on commas after which every quote is paired, in linear time."""
+    paired = [True] * (len(text) + 1)
+    closing: dict[str, int] = {}
+    for i in range(len(text) - 1, -1, -1):
+        char = text[i]
+        if char in "\"'":
+            end = closing.get(char)
+            paired[i] = end is not None and paired[end + 1]
+            closing[char] = i
+        else:
+            paired[i] = paired[i + 1]
+    parts, start = [], 0
+    for i, char in enumerate(text):
+        if char == "," and paired[i + 1]:
+            parts.append(text[start:i])
+            start = i + 1
+    parts.append(text[start:])
+    return parts
+
+
 def _scalar(value: str):
     value = _uncomment(value).strip()
     if not value or value.lower() in ("null", "none", "~"):
@@ -39,7 +60,7 @@ def _scalar(value: str):
     if value.startswith("[[") and value.endswith("]]"):
         return value
     if value.startswith("[") and value.endswith("]"):
-        return [_scalar(part) for part in re.split(r",(?=(?:[^\"']|\"[^\"]*\"|'[^']*')*$)", value[1:-1]) if part.strip()]
+        return [_scalar(part) for part in _split_list(value[1:-1]) if part.strip()]
     if value[0] in "\"'" and value[-1:] == value[0]:
         try:
             return ast.literal_eval(value)
@@ -134,10 +155,13 @@ def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
                 fence = None
             content.append(line)
             continue
-        match = None if fence else re.match(r"^(#{1,3})\s+(.+?)\s*#*\s*$", line.rstrip())
+        stripped = line.rstrip()
+        # The title is trimmed with str methods: a lazy regex group here is cubic.
+        match = None if fence else re.match(r"^(#{1,3})(?=\s)", stripped)
         if match:
             flush()
-            heading, level = match.group(2), len(match.group(1))
+            title = stripped[match.end():].lstrip()
+            heading, level = title.rstrip("#").rstrip() or title[0], len(match.group(1))
             base = slugify(heading)
             anchor, suffix = base, 2
             while anchor in used:
@@ -157,9 +181,45 @@ def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
     return result
 
 
+_LINK_STOP = re.compile(r"[\]|]")
+
+
+def _relation_before(body: str, start: int, floor: int) -> str | None:
+    """Return the ``relation::`` prefix ending at ``start``, if there is one."""
+    end = start
+    while end > floor and body[end - 1].isspace():
+        end -= 1
+    if end - 2 < floor or body[end - 2:end] != "::":
+        return None
+    end -= 2
+    begin = end
+    while begin > floor and (body[begin - 1].isalnum() or body[begin - 1] in "_-"):
+        begin -= 1
+    return body[begin:end] or None
+
+
 def extract_links(body: str, note_id: str, supersedes: str | None = None) -> list[TypedLink]:
-    pattern = r"(?:(?P<relation>[\w-]+)::\s*)?\[\[(?P<target>[^\]|]+)(?:\|[^\]]*)?\]\]"
-    links = [TypedLink(note_id, m.group("target").strip(), m.group("relation") or "links_to") for m in re.finditer(pattern, body)]
+    # A single forward scan: a regex over this grammar is quadratic on long words
+    # and on repeated unclosed brackets.
+    links, position, floor = [], 0, 0
+    while (start := body.find("[[", position)) >= 0:
+        stop = _LINK_STOP.search(body, start + 2)
+        if stop is None:
+            break
+        close = stop.start()
+        if close == start + 2:
+            position = start + 1
+            continue
+        if stop.group() == "|":
+            close = body.find("]", close)
+            if close < 0:
+                break
+        if not body.startswith("]]", close):
+            position = close
+            continue
+        target = body[start + 2:stop.start()].strip()
+        links.append(TypedLink(note_id, target, _relation_before(body, start, floor) or "links_to"))
+        position = floor = close + 2
     if supersedes:
         target = re.sub(r"^\[\[|\]\]$", "", str(supersedes)).split("|")[0]
         links.append(TypedLink(note_id, target, "supersedes"))

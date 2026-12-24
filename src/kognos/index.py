@@ -537,7 +537,8 @@ class SqliteIndex:
         return result
 
     def search_text(self, query: str, *, limit: int = 10, filters: CatalogFilter | None = None) -> list[SearchHit]:
-        tokens = re.findall(r"\w+", query, re.UNICODE)
+        # Repeated terms make bm25 ranking quadratic.
+        tokens = list({t.casefold(): t for t in re.findall(r"\w+", query, re.UNICODE)}.values())
         if not tokens or limit <= 0: return []
         eligible = self._eligible_sections(filters)
         if not eligible: return []

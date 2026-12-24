@@ -122,6 +122,9 @@ class NotFoundError(KognosError, LookupError): pass
 class ProposeLockedError(AccessDeniedError): pass
 
 
+MAX_SEARCH_TEXT = 4096
+
+
 class FirmBrainService:
     def __init__(self, index: IndexBackend, *, truth_map: list[TruthMapEntry] | None = None, propose_locked: bool = False, gate=None):
         self.gate = gate
@@ -150,6 +153,10 @@ class FirmBrainService:
     def get_context_pack(self, caller: CallerContext, purpose: str, entity: str | None = None, *, query: str | None = None, query_vector: Sequence[float] | None = None, limit: int = 10, as_of_valid: str | None = None, as_of_recorded: str | None = None, rrf_k: float = 60, text_weight: float = 1, vector_weight: float = 1, depth: int = 1, link_types: Sequence[str] | None = None, direction: str = "out") -> dict:
         if limit < 1 or not all(math.isfinite(x) for x in (rrf_k, text_weight, vector_weight)) or rrf_k < 0 or text_weight < 0 or vector_weight < 0:
             raise ValueError("Invalid ranking parameters")
+        if not isinstance(purpose, str) or any(value is not None and not isinstance(value, str) for value in (entity, query)):
+            raise ValueError("Search text must be a string")
+        if any(len(value) > MAX_SEARCH_TEXT for value in (purpose, entity, query) if value is not None):
+            raise ValueError("Search text is too long")
         now = datetime.now(timezone.utc).isoformat()
         f = self._filter(caller, as_of_valid=as_of_valid or now, as_of_recorded=as_of_recorded or now)
         records = {r["note_id"]: r for r in self.index.filter_catalog(f, limit=2**31-1)}
@@ -235,7 +242,7 @@ class FirmBrainService:
                 sections = [s for s in sections if s["anchor"] == anchor]
                 if not sections: raise NotFoundError("Passage unavailable")
             return {"note_id": r["note_id"], "path": r["path"], "content_hash": r["content_hash"], "sections": sections, "body": self._render(sections)}
-        if not query: raise ValueError("A grep query is required")
+        if not isinstance(query, str) or not query: raise ValueError("A grep query is required")
         if len(query) > 256 or re.search(r"[+*{?(]", query):
             raise ValueError("Unsafe grep expression")
         try:
@@ -531,7 +538,8 @@ class FirmBrainService:
         else:
             raise ValueError("Invalid cursor")
         rows = self.index.list_signals(0, 2**31-1)
-        candidates = [x for x in rows if x["id"] > after or x["id"] in pending or _in_ranges(x["id"], ranges)]
+        listed = set(pending)
+        candidates = [x for x in rows if x["id"] > after or x["id"] in listed or _in_ranges(x["id"], ranges)]
         visible = []
         deferred = set(pending) | {x["id"] for x in rows if _in_ranges(x["id"], ranges)}
         scan = after

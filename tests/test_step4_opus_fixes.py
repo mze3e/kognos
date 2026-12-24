@@ -278,3 +278,42 @@ def test_grep_rejects_grouping_that_backtracks_without_quantifiers(setup):
             service.get_passage(caller, "*", mode="grep", query=expression)
     # Alternation and character classes without groups stay available.
     assert service.get_passage(caller, "*", mode="grep", query="[Pp]olicy|password")["matches"]
+
+
+def test_context_pack_bounds_search_text(setup):
+    from kognos.service import FirmBrainService
+    _, index, caller = setup
+    service = FirmBrainService(index)
+    once = service.get_context_pack(caller, "policy")
+    repeated = service.get_context_pack(caller, "policy POLICY " * 200)
+    assert [p["anchor"] for p in repeated["passages"]] == [p["anchor"] for p in once["passages"]]
+    statements = []
+    index.conn.set_trace_callback(statements.append)
+    service.get_context_pack(caller, "policy POLICY " * 200)
+    index.conn.set_trace_callback(None)
+    match = [s for s in statements if "MATCH" in s]
+    assert match and all(s.lower().count('"policy"') == 1 for s in match)
+    for arguments in ({"purpose": "x" * 4097}, {"purpose": "x", "query": "x" * 4097}, {"purpose": "x", "entity": ["x"]}, {"purpose": 5}):
+        with pytest.raises(ValueError):
+            service.get_context_pack(caller, **arguments)
+
+
+def test_grep_rejects_non_string_query(setup):
+    from kognos.service import FirmBrainService
+    _, index, caller = setup
+    service = FirmBrainService(index)
+    for query in (["(a)"], {"a": 1}, 5, True):
+        with pytest.raises(ValueError):
+            service.get_passage(caller, "*", mode="grep", query=query)
+
+
+def test_vault_parsing_stays_linear_on_hostile_text():
+    import time
+    from kognos.models import NoteFrontMatter
+    from kognos.vault import extract_links, parse_front_matter, parse_sections
+    started = time.monotonic()
+    assert parse_sections("# a" + " " * 100_000 + "b", NoteFrontMatter())[0].heading.endswith("b")
+    for body in ("a" * 200_000, "[[" * 100_000, "[[a|" * 50_000, "[[a" * 50_000 + "]", "a::" + " " * 100_000 + "[[x]]"):
+        extract_links(body, "n")
+    parse_front_matter("---\ntags: [" + "a," * 100_000 + "a]\n---\n")
+    assert time.monotonic() - started < 10
