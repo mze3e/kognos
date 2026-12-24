@@ -4,7 +4,9 @@ from __future__ import annotations
 import ast
 import hashlib
 import difflib
+import os
 import re
+import uuid
 from dataclasses import fields
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -343,14 +345,40 @@ def current_note_events(notes, *, include_future=False):
     return events
 
 
+def write_new_file(path: Path, text: str) -> None:
+    """Create ``path`` with ``text``; never overwrite, never leave a partial file."""
+    # open("x") rather than mkstemp, so the file gets the usual umask permissions.
+    temporary = path.parent / f".{uuid.uuid4().hex}.tmp"
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            raise
+        except OSError:  # The filesystem has no hard links.
+            created = False
+            try:
+                with path.open("x", encoding="utf-8") as stream:
+                    created = True
+                    stream.write(text)
+            except BaseException:
+                if created:
+                    path.unlink(missing_ok=True)
+                raise
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def write_end_record(root, event):
     """Create an exclusively created closure ledger entry."""
     import json
     ledger = Path(root).resolve() / ".kognos" / "end-records"
     ledger.mkdir(parents=True, exist_ok=True)
     path = ledger / (hashlib.sha256(event["note_id"].encode()).hexdigest() + ".md")
-    with path.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(event, sort_keys=True) + "\n")
+    write_new_file(path, json.dumps(event, sort_keys=True) + "\n")
     return path
 
 
@@ -395,6 +423,5 @@ def write_linked_end_record(root, event):
     ledger = Path(root).resolve() / ".kognos" / "end-records"
     ledger.mkdir(parents=True, exist_ok=True)
     path = ledger / (hashlib.sha256((event["note_id"] + "\n" + event["recorded_until"]).encode()).hexdigest() + ".md")
-    with path.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(event, sort_keys=True) + "\n")
+    write_new_file(path, json.dumps(event, sort_keys=True) + "\n")
     return path
