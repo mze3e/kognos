@@ -5,6 +5,7 @@ from dataclasses import dataclass, field
 from collections import Counter
 from enum import StrEnum
 import re
+from bisect import bisect_left, bisect_right
 from typing import Any, Callable
 
 from .entities import EntityRegistry
@@ -12,6 +13,36 @@ from .models import VaultNote, classification_rank
 from .ontology import OntologyPack, ValidationReport, load_ontology_pack, validate_entity, validate_note, validate_relation
 from .review import ReviewQueue
 from .vault import content_hash, is_active_at
+
+
+_INLINE_OPENER = re.compile(r"\[\[|`+")
+
+
+def _inline_spans(text: str) -> list[tuple[int, int]]:
+    """Spans of wikilinks and inline code, found without backtracking."""
+    runs: dict[int, list[int]] = {}
+    for run in re.finditer(r"`+", text):
+        runs.setdefault(len(run.group()), []).append(run.start())
+    spans, position, links_close = [], 0, True
+    while opener := _INLINE_OPENER.search(text, position):
+        start = opener.start()
+        if opener.group() == "[[":
+            end = text.find("]]", start + 2) if links_close else -1
+            if end < 0:
+                links_close, position = False, start + 1
+                continue
+            position = end + 2
+            spans.append((start, position))
+            continue
+        position = opener.end()
+        # The longest opener, up to the whole run, that a later equal run closes.
+        for length in range(len(opener.group()), 0, -1):
+            later = runs.get(length)
+            if later and later[-1] > start:
+                position = later[bisect_right(later, start)] + length
+                spans.append((start, position))
+                break
+    return spans
 
 
 class IngestionMode(StrEnum):
@@ -72,8 +103,14 @@ class IngestionPipeline:
                         fence = marker.group(1)
                         protected.append((offset, offset + len(line)))
                     offset += len(line)
-                protected.extend(m.span() for m in re.finditer(r"\[\[[\s\S]*?\]\]|(`+)(?:[\s\S]*?)(?<!`)\1(?!`)", text))
-                occupied = list(protected)
+                protected.extend(_inline_spans(text))
+                starts, ends = [], []  # Disjoint, sorted spans that links must avoid.
+                for start, end in sorted(protected):
+                    if ends and start < ends[-1]:
+                        ends[-1] = max(ends[-1], end)
+                    else:
+                        starts.append(start)
+                        ends.append(end)
                 for row in aliases:
                     alias = row[0]
                     resolution = self.registry.resolve(alias, collection=note.front_matter.collection, zones=note.front_matter.zones, max_classification=section.classification)
@@ -83,9 +120,11 @@ class IngestionPipeline:
                     if not pattern:
                         continue
                     for match in re.finditer(r"(?<!\w)" + pattern + r"(?!\w)", text, re.I):
-                        if any(match.start() < end and match.end() > start for start, end in occupied):
+                        before = bisect_left(starts, match.end())
+                        if before and ends[before - 1] > match.start():
                             continue
-                        occupied.append(match.span())
+                        starts.insert(before, match.start())
+                        ends.insert(before, match.end())
                         entity = self.registry.get(resolution.entity_id) if resolution.entity_id else None
                         target = entity["provenance"].get("note_id") if entity else None
                         target = target if isinstance(target, str) and target.strip() else resolution.entity_id

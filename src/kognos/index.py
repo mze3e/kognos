@@ -28,6 +28,18 @@ def check_fts5_available() -> bool:
         return False
 
 
+MAX_SEARCH_TERMS = 64
+
+
+def search_terms(query: str) -> list[str]:
+    """Return the first distinct words of a text query.
+
+    Ranking cost grows with the square of the term count once a tokenizer folds
+    different spellings together, so the count is capped as well as de-duplicated.
+    """
+    return list(dict.fromkeys(t.lower() for t in re.findall(r"\w+", query, re.UNICODE)))[:MAX_SEARCH_TERMS]
+
+
 class IndexBackend(Protocol):
     embedding_provider: EmbeddingProvider | None
     remote_max_classification: str | None
@@ -537,8 +549,7 @@ class SqliteIndex:
         return result
 
     def search_text(self, query: str, *, limit: int = 10, filters: CatalogFilter | None = None) -> list[SearchHit]:
-        # Repeated terms make bm25 ranking quadratic.
-        tokens = list({t.casefold(): t for t in re.findall(r"\w+", query, re.UNICODE)}.values())
+        tokens = search_terms(query)
         if not tokens or limit <= 0: return []
         eligible = self._eligible_sections(filters)
         if not eligible: return []

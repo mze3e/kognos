@@ -16,7 +16,7 @@ Ordinary notes in the playbooks collection cannot be added or superseded through
 
 The Firm Brain contract has nine tools: `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. Mount the dispatcher behind Kognita's MCP proxy and supply a trusted caller context. Missing or unauthorized passages and playbooks raise `NotFoundError`; missing entitlements raise `AccessDeniedError`; locked proposals raise `ProposeLockedError`. Proposals never change vault files.
 
-`get_passage` in grep mode takes a restricted regular expression of up to 256 characters. The characters `+ * { ? (` are rejected anywhere in the query, including when escaped or inside a character class, so that a query cannot cause runaway backtracking. Use `|` for alternatives, such as `invoice|receipt`. `get_context_pack` accepts up to 4096 characters each for `purpose`, `entity` and `query`, and counts a repeated word once in text search.
+`get_passage` in grep mode takes a restricted regular expression of up to 256 characters. The characters `+ * { ? (` are rejected anywhere in the query, including when escaped or inside a character class, so that a query cannot cause runaway backtracking. Use `|` for alternatives, such as `invoice|receipt`. `get_context_pack` accepts up to 4096 characters each for `purpose`, `entity` and `query`, and text search uses the first 64 distinct words.
 
 See [the plan](docs/PLAN.md) for the architecture and roadmap. The JavaScript scaffold remains available separately. MIT licensed; see [LICENSE](LICENSE).
 

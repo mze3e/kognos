@@ -317,3 +317,33 @@ def test_vault_parsing_stays_linear_on_hostile_text():
         extract_links(body, "n")
     parse_front_matter("---\ntags: [" + "a," * 100_000 + "a]\n---\n")
     assert time.monotonic() - started < 10
+
+
+def test_search_terms_are_capped_after_tokenizer_folding():
+    from kognos.index import MAX_SEARCH_TERMS, search_terms
+    accented = " ".join(a + b + c for a in "tťţṫ" for b in "hĥḧḣȟ" for c in "eéèêëēėęě")
+    assert len(search_terms(accented)) == MAX_SEARCH_TERMS
+    assert search_terms("Straße strasse STRASSE") == ["straße", "strasse"]
+
+
+def test_front_matter_nesting_is_bounded():
+    from kognos.vault import parse_front_matter
+    assert parse_front_matter("---\ntags: [[[a], b], c]\n---\n")[0]["tags"]
+    with pytest.raises(ValueError, match="nested too deeply"):
+        parse_front_matter("---\ntags: " + "[ " * 1000 + "a" + " ]" * 1000 + "\n---\n")
+    with pytest.raises(ValueError, match="too complex"):
+        parse_front_matter('---\ntitle: "a"+' + "-" * 100_000 + '"b"\n---\n')
+
+
+def test_repeated_headings_and_protected_spans_stay_linear():
+    import time
+    from kognos.ingestion import _inline_spans
+    from kognos.models import NoteFrontMatter
+    from kognos.vault import parse_sections
+    started = time.monotonic()
+    sections = parse_sections("# a-2\n" + "# a\n" * 20_000, NoteFrontMatter())
+    assert [s.anchor for s in sections[:4]] == ["a-2", "a", "a-3", "a-4"]
+    assert len({s.anchor for s in sections}) == 20_001
+    for text in ("[[" * 100_000, "`" * 200_000 + "a", "` `` " * 40_000):
+        _inline_spans(text)
+    assert time.monotonic() - started < 10

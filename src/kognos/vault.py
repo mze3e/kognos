@@ -51,7 +51,10 @@ def _split_list(text: str) -> list[str]:
     return parts
 
 
-def _scalar(value: str):
+MAX_LIST_DEPTH = 4
+
+
+def _scalar(value: str, depth: int = 0):
     value = _uncomment(value).strip()
     if not value or value.lower() in ("null", "none", "~"):
         return None
@@ -60,12 +63,17 @@ def _scalar(value: str):
     if value.startswith("[[") and value.endswith("]]"):
         return value
     if value.startswith("[") and value.endswith("]"):
-        return [_scalar(part) for part in _split_list(value[1:-1]) if part.strip()]
+        # Each level rescans its whole value, and front matter is re-parsed on reads.
+        if depth >= MAX_LIST_DEPTH:
+            raise ValueError("Front matter lists are nested too deeply")
+        return [_scalar(part, depth + 1) for part in _split_list(value[1:-1]) if part.strip()]
     if value[0] in "\"'" and value[-1:] == value[0]:
         try:
             return ast.literal_eval(value)
         except (ValueError, SyntaxError):
             return value[1:-1]
+        except (RecursionError, MemoryError) as exc:
+            raise ValueError("Front matter value is too complex") from exc
     return value
 
 
@@ -139,6 +147,7 @@ def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
     if len(overrides) != len(fm.sections):
         raise ValueError("Duplicate section override")
     result, used, stack = [], {"__preamble__"}, []
+    next_suffix: dict[str, int] = {}
     heading, level, anchor, content = "", 0, "__preamble__", []
     effective = max((fm.classification, overrides.get("__preamble__", fm.classification)), key=classification_rank)
     fence = None
@@ -163,10 +172,11 @@ def parse_sections(body: str, fm: NoteFrontMatter) -> list[NoteSection]:
             title = stripped[match.end():].lstrip()
             heading, level = title.rstrip("#").rstrip() or title[0], len(match.group(1))
             base = slugify(heading)
-            anchor, suffix = base, 2
+            anchor, suffix = base, next_suffix.get(base, 2)
             while anchor in used:
                 anchor = f"{base}-{suffix}"
                 suffix += 1
+            next_suffix[base] = suffix
             used.add(anchor)
             while stack and stack[-1][0] >= level:
                 stack.pop()
