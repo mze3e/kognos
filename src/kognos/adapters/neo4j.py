@@ -13,7 +13,7 @@ from typing import Any
 
 from ..index import PARSER_VERSION, search_terms
 from ..models import CLASSIFICATIONS, CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records
+from ..vault import _instant, extract_links, load_note, parse_front_matter, vault_paths, read_end_records
 
 
 # All values, including authorization parameters, are supplied separately to Cypher.
@@ -31,6 +31,14 @@ AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_
 
 
 class Neo4jIndexBackend:
+    @staticmethod
+    def _parses(note):
+        try:
+            parse_front_matter(note.get('raw_text') or '')
+        except ValueError:
+            return False
+        return True
+
     @staticmethod
     def _unexpired(note):
         expiry = note.get('expires_at')
@@ -209,7 +217,7 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
         rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true AND ' + _SCOPE + ' RETURN properties(n) AS note, n.expires_at AS expires_at ORDER BY n.note_id', p)
         # Neo4j 5.26 can return true for expires_at inside properties(n) after an IS NOT NULL test.
         rows = [{'note': {**r['note'], 'expires_at': r.get('expires_at')} if r.get('expires_at') else r['note']} for r in rows]
-        rows = [row for row in rows if self._unexpired(row['note'])][:limit]
+        rows = [row for row in rows if self._unexpired(row['note']) and self._parses(row['note'])][:limit]
         defaults = dict.fromkeys(('valid_from', 'valid_to', 'recorded_at', 'recorded_until',
                                   'retention_date', 'source_ref', 'supersedes', 'content_hash',
                                   'playbook_key', 'version', 'published_at', 'owner',

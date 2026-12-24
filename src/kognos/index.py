@@ -40,7 +40,8 @@ def search_terms(query: str) -> list[str]:
     # Keep the caller's spelling: SQLite cannot fold every letter Python lowercases.
     terms: dict[str, str] = {}
     for token in re.findall(r"\w+", query, re.UNICODE):
-        terms.setdefault(token.lower(), token)
+        # Only ASCII case is certainly folded alike by Python and SQLite.
+        terms.setdefault(token.lower() if token.isascii() else token, token)
     return list(terms.values())[:MAX_SEARCH_TERMS]
 
 
@@ -403,6 +404,8 @@ class SqliteIndex:
         paths = {p.relative_to(root).with_suffix("").as_posix(): p for p in vault_paths(root)}
         existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
         summary = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0, "failed": []}
+        model_changed = bool(self.embedding_provider and model_row and model_row[0] != self._embedding_signature())
+        refresh_failed = False
         with self.conn:
             ledger_conflict = end_records is None
             if not ledger_conflict:
@@ -445,6 +448,7 @@ class SqliteIndex:
                         summary["unchanged"] += 1
                     continue
                 old = existing.get(note_id)
+                refresh_only = False
                 try:
                     data = path.read_bytes()
                     stat = path.stat()
@@ -458,6 +462,8 @@ class SqliteIndex:
                         self._record_file(note_id, stat, data)
                         continue
                     note = load_note(path, root, data=data)
+                    # Same bytes that still parse: only the parser version moved on.
+                    refresh_only = bool(reparse and old and old["file_hash"] == digest and not model_changed)
                     preserved = []
                     if old and old["file_hash"] == digest and not self.embedding_provider and not model_row:
                         preserved = [tuple(row) for row in self.conn.execute("SELECT note_id, anchor, embedding_json, norm FROM vectors WHERE note_id=?", (note_id,))]
@@ -474,7 +480,10 @@ class SqliteIndex:
                         raise
                     summary["updated" if old else "added"] += 1
                 except Exception as exc:
-                    self._remove(note_id)
+                    if refresh_only:
+                        refresh_failed = True  # Keep the entry and retry on the next sync.
+                    else:
+                        self._remove(note_id)
                     summary["failed"].append({"path": path.relative_to(root).as_posix(), "error": str(exc)})
             if not ledger_conflict:
                 from .signals import closure_signals_by_note
@@ -489,7 +498,7 @@ class SqliteIndex:
             if not self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
                 self.conn.execute("DELETE FROM metadata WHERE key='embedding_model'")
             meta_rows = [("vault_root", str(root)), ("last_indexed_at", datetime.now(timezone.utc).isoformat()), ("last_sync_summary", json.dumps(summary))]
-            if not ledger_conflict:
+            if not ledger_conflict and not refresh_failed:
                 meta_rows.append(("parser_version", PARSER_VERSION))
             for key, value in meta_rows:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", (key, value))

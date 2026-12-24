@@ -328,7 +328,7 @@ def test_search_terms_are_capped_after_tokenizer_folding():
 
 def test_front_matter_nesting_is_bounded():
     from kognos.vault import parse_front_matter
-    assert parse_front_matter("---\ntags: [[[a], b], c]\n---\n")[0]["tags"]
+    assert parse_front_matter("---\ntags: [ [ [a] ], b]\n---\n")[0]["tags"] == [[["a"]], "b"]
     with pytest.raises(ValueError, match="nested too deeply"):
         parse_front_matter("---\ntags: " + "[ " * 1000 + "a" + " ]" * 1000 + "\n---\n")
     with pytest.raises(ValueError, match="too complex"):
@@ -370,5 +370,43 @@ def test_unparseable_stored_note_is_hidden_and_reported(tmp_path, monkeypatch):
         assert visible() == ["good"]
         assert [f["path"] for f in index.sync_vault(root)["failed"]] == ["deep.md"]
         assert visible() == ["good"]
+    finally:
+        index.close()
+
+
+def test_search_terms_keep_non_ascii_spellings_apart():
+    from kognos.index import search_terms
+    assert search_terms("\u1ca0 \u10d0 Policy POLICY") == ["\u1ca0", "\u10d0", "Policy"]
+
+
+def test_failed_reparse_keeps_unchanged_notes_and_retries(tmp_path):
+    from kognos.embeddings import HashEmbeddingProvider
+    from kognos.index import PARSER_VERSION, SqliteIndex
+
+    class Flaky(HashEmbeddingProvider):
+        down = False
+
+        def embed_texts(self, texts):
+            if self.down:
+                raise RuntimeError("provider unavailable")
+            return super().embed_texts(texts)
+
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "a.md").write_text("---\nclassification: public\napproval_status: approved\n---\nbody\n")
+    provider = Flaky(4)
+    index = SqliteIndex(tmp_path / "db", embedding_provider=provider)
+    try:
+        index.sync_vault(root)
+        index.conn.execute("UPDATE metadata SET value='6' WHERE key='parser_version'")
+        index.conn.commit()
+        version = lambda: index.conn.execute("SELECT value FROM metadata WHERE key='parser_version'").fetchone()[0]
+        count = lambda table: index.conn.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        provider.down = True
+        assert [f["path"] for f in index.sync_vault(root)["failed"]] == ["a.md"]
+        assert (count("notes"), count("vectors"), version()) == (1, 1, "6")
+        provider.down = False
+        assert index.sync_vault(root)["updated"] == 1
+        assert (count("notes"), count("vectors"), version()) == (1, 1, PARSER_VERSION)
     finally:
         index.close()
