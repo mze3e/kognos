@@ -345,8 +345,8 @@ def current_note_events(notes, *, include_future=False):
     return events
 
 
-def write_new_file(path: Path, text: str) -> None:
-    """Create ``path`` with ``text``; never overwrite, never leave a partial file."""
+def stage_file(path: Path, text: str) -> Path:
+    """Write ``text`` in full beside ``path``, ready for ``publish_file``."""
     # open("x") rather than mkstemp, so the file gets the usual umask permissions.
     temporary = path.parent / f".{uuid.uuid4().hex}.tmp"
     try:
@@ -354,20 +354,35 @@ def write_new_file(path: Path, text: str) -> None:
             stream.write(text)
             stream.flush()
             os.fsync(stream.fileno())
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return temporary
+
+
+def publish_file(temporary: Path, path: Path) -> None:
+    """Give a staged file its name; never overwrite, never leave a partial file."""
+    try:
+        os.link(temporary, path)
+    except FileExistsError:
+        raise
+    except OSError:  # The filesystem has no hard links.
+        created = False
         try:
-            os.link(temporary, path)
-        except FileExistsError:
+            with path.open("xb") as stream:
+                created = True
+                stream.write(temporary.read_bytes())
+        except BaseException:
+            if created:
+                path.unlink(missing_ok=True)
             raise
-        except OSError:  # The filesystem has no hard links.
-            created = False
-            try:
-                with path.open("x", encoding="utf-8") as stream:
-                    created = True
-                    stream.write(text)
-            except BaseException:
-                if created:
-                    path.unlink(missing_ok=True)
-                raise
+
+
+def write_new_file(path: Path, text: str) -> None:
+    """Create ``path`` with ``text``; never overwrite, never leave a partial file."""
+    temporary = stage_file(path, text)
+    try:
+        publish_file(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
 

@@ -11,6 +11,8 @@ from functools import lru_cache
 import json
 import math
 import re
+import sqlite3
+import time
 import uuid
 from collections.abc import Sequence
 from dataclasses import asdict
@@ -617,49 +619,42 @@ class FirmBrainService:
                         fields[optional] = item[optional]
                 raw = "---\n" + "".join(f"{k}: {dump_front_matter_value(v)}\n" for k, v in fields.items()) + "---\n" + item["body"] + "\n"
                 from .vault import write_new_file
-                if path.exists():
-                    self._discard_orphan_playbook(path, root, item, raw)
-                write_new_file(path, raw)
                 try:
-                    note = load_note(path, root)
-                    if note.front_matter.collection != item["collection"] or set(note.front_matter.zones) != set(item["zones"]) or note.front_matter.classification != item["classification"] or note.front_matter.playbook_key != item["key"] or str(note.front_matter.version) != str(item["version"]):
-                        raise ValueError("Published playbook metadata changed")
-                    self.index.index_note(note)
-                except Exception:
-                    path.unlink(missing_ok=True)
-                    raise
+                    write_new_file(path, raw)
+                    created = True
+                except FileExistsError:
+                    item = self._adopt_publication(path, root, item, raw)
+                    created = False
+                note = load_note(path, root)
+                if note.front_matter.collection != item["collection"] or set(note.front_matter.zones) != set(item["zones"]) or note.front_matter.classification != item["classification"] or note.front_matter.playbook_key != item["key"] or str(note.front_matter.version) != str(item["version"]):
+                    if created:
+                        path.unlink(missing_ok=True)
+                    raise ValueError("Published playbook metadata changed")
+                # A failure from here on keeps the file, and publishing again adopts it.
+                self.index.index_note(note)
                 item = {**item, "content_hash": note.content_hash, "citation": {"note_id": note.note_id, "path": str(note.path), "content_hash": note.content_hash, "source_ref": note.front_matter.source_ref}}
-        try:
-            self.index.record_signal("playbook_workflow", {"_kognos_signal": {"collection": item["collection"], "zones": item["zones"], "classification": item["classification"], "approval_status": "draft" if item["status"] in ("draft", "review") else "approved", "occurred_at": item["recorded_at"]}, "data": item})
-        except Exception:
-            # Withdraw the publication only if the workflow can confirm it was not recorded.
-            if item["status"] == "published" and self._playbooks().get((item["key"], item["version"]), {}).get("status") != "published":
-                path.unlink(missing_ok=True)
-                self.index.remove_note(note.note_id)
-            raise
+        self.index.record_signal("playbook_workflow", {"_kognos_signal": {"collection": item["collection"], "zones": item["zones"], "classification": item["classification"], "approval_status": "draft" if item["status"] in ("draft", "review") else "approved", "occurred_at": item["recorded_at"]}, "data": item})
         return dict(item)
 
-    def _discard_orphan_playbook(self, path, root, item, raw):
-        """Remove the file left by an interrupted publication of this exact playbook.
+    def _adopt_publication(self, path, root, item, raw):
+        """Reuse the file left by an interrupted publication of this exact playbook.
 
-        The workflow still says ``review``, so nothing has been published. A file
-        that differs in anything but who published it and when is left in place.
+        Only who published it and when may differ; both are then taken from the file.
         """
         from .vault import load_note
         existing, expected = load_note(path, root), load_note(path, root, data=raw.encode("utf-8"))
 
         def identity(note):
-            fm = note.front_matter
-            extra = {k: v for k, v in fm.extra.items() if k != "approver"}
-            return (fm.title, fm.playbook_key, str(fm.version), fm.collection, sorted(fm.zones), fm.classification,
-                    fm.source_ref, fm.valid_from, fm.valid_to, extra, note.body)
+            fields = asdict(note.front_matter)
+            fields.pop("published_at")
+            fields["extra"] = {k: v for k, v in fields["extra"].items() if k != "approver"}
+            return fields, note.body
 
         if identity(existing) != identity(expected):
             raise ValueError("A different playbook file already exists for this version")
-        if self._playbooks().get((item["key"], item["version"]), {}).get("status") == "published":
-            raise ValueError("Playbook version is already published")
-        path.unlink()
-        self.index.remove_note(existing.note_id)
+        if self._playbooks().get((item["key"], item["version"]), {}).get("status") != "review":
+            raise ValueError("Playbook version is no longer in review")
+        return {**item, "published_at": existing.front_matter.published_at, "approver": existing.front_matter.extra.get("approver")}
 
     def _playbook_gate(self, caller, action, item):
         decision = decide(self.gate, action=action, caller=caller, resource=item["key"], tier="institutional", payload=item)
@@ -719,14 +714,20 @@ class FirmBrainService:
         return self._save_playbook(caller, item)
 
     def _record_closure(self, event, replacement=None):
-        try:
-            self.index.record_end_record(event, replacement)
-        except Exception:
-            # A concurrent sync or rebuild can import the ledger entry before this write.
-            if self.index.get_end_record(event["note_id"]) != event:
-                raise
-            if replacement is not None and self.index.get_note(replacement.note_id) is None:
-                self.index.index_note(replacement)
+        for attempts_left in range(11, -1, -1):
+            try:
+                self.index.record_end_record(event, replacement)
+                return
+            except Exception as exc:
+                # A concurrent sync or rebuild can import the ledger entry before this write.
+                if self.index.get_end_record(event["note_id"]) == event:
+                    break
+                # It can also hold SQLite's write lock past one busy timeout.
+                if not attempts_left or not isinstance(exc, sqlite3.OperationalError) or "locked" not in str(exc):
+                    raise
+                time.sleep(0.1)
+        if replacement is not None and self.index.get_note(replacement.note_id) is None:
+            self.index.index_note(replacement)
 
     def _close_published_playbook(self, caller, item, reason):
         from pathlib import Path
@@ -800,8 +801,7 @@ class FirmBrainService:
             workflow = self._playbooks().get((key, vault["version"]))
             closure = self.index.get_end_record(vault["citation"]["note_id"]) if hasattr(self.index, "get_end_record") else None
             closed = bool(closure and _instant(closure["recorded_until"]) <= datetime.now(timezone.utc) and _instant(closure["valid_to"]) <= datetime.now(timezone.utc))
-            # A playbook the workflow knows is served only once the workflow records publication.
-            if (not workflow or workflow.get("status") == "published") and not closed:
+            if (not workflow or workflow.get("status") != "deprecated") and not closed:
                 items.append({**vault, "status": "published"})
         except NotFoundError:
             pass
@@ -884,7 +884,7 @@ class FirmBrainService:
     def append_end_record(self, caller, vault_root, note_id, valid_to=None, recorded_until=None, reason="", supersedes_payload=None):
         """Close a note by appending an auditable vault event."""
         from pathlib import Path
-        from .vault import load_note, write_end_record, read_end_records, write_new_file
+        from .vault import load_note, write_end_record, read_end_records, stage_file, publish_file
 
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
@@ -914,6 +914,7 @@ class FirmBrainService:
         replacement_path = None
         replacement = None
         replacement_created = False
+        staged = None
         event = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until, "reason": reason, "decision_id": decision["decision_id"], "evidence_id": decision["evidence_id"], "knowledge_lead_approval": decision.get("knowledge_lead_approval"), "actor": caller.caller_id, "action_at": closed_at.isoformat(), "occurred_at": closed_at.isoformat(), **{k: note[k] for k in ("collection", "zones", "classification", "approval_status")}}
         try:
             if supersedes_payload is not None:
@@ -960,10 +961,12 @@ class FirmBrainService:
                 if any(anchor not in replacement_classes or not classification_at_most(level, replacement_classes[anchor]) for anchor, level in original_classes.items() if level != original.front_matter.classification):
                     raise AccessDeniedError("Replacement lowers section classification")
                 event["superseding_note_id"] = new_id
+            if replacement is not None:
+                staged = stage_file(replacement_path, text)
             ledger_path = write_end_record(root, event)
             try:
                 if replacement is not None:
-                    write_new_file(replacement_path, text)
+                    publish_file(staged, replacement_path)
                     replacement_created = True
                 self._record_closure(event, replacement)
             except Exception:
@@ -976,6 +979,9 @@ class FirmBrainService:
             if replacement_created:
                 replacement_path.unlink()
             raise
+        finally:
+            if staged is not None:
+                staged.unlink(missing_ok=True)
         return event
 
     def apply_proposal(self, caller, proposal_id, note):

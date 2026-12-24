@@ -123,7 +123,11 @@ class SqliteIndex:
             self.conn.execute("INSERT INTO note_events_v2 (seq,note_id,field,timestamp) SELECT seq,note_id,field,timestamp FROM note_events")
         # Databases from earlier versions hold notes whose events are missing or unscoped.
         # A cursor read before they are completed would skip or replay them.
-        if not self.conn.execute("SELECT 1 FROM metadata WHERE key='note_events_complete'").fetchone():
+        self.conn.commit()
+        complete = "SELECT 1 FROM metadata WHERE key='note_events_complete'"
+        if not self.conn.execute(complete).fetchone():
+            self.conn.execute("BEGIN IMMEDIATE")  # One opener completes the events; others wait.
+        if not self.conn.execute(complete).fetchone():
             for note in self.list_signal_notes():
                 try:
                     self._record_note_events(note)

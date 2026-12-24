@@ -130,36 +130,136 @@ class Crash(BaseException):
 @pytest.mark.parametrize("kind", BACKENDS)
 @pytest.mark.parametrize("error", [RuntimeError("signal store down"), Crash()])
 def test_publication_recovers_when_the_workflow_write_is_lost(tmp_path, monkeypatch, kind, error):
-    from kognos.service import NotFoundError
     root, index, service, reviewer = _in_review(kind, tmp_path)
     try:
         _fail_next_signal(monkeypatch, index, error)
         with pytest.raises(type(error)):
             service.publish_playbook(reviewer, "guide", "1")
-        if isinstance(error, Exception):
-            assert list((root / "playbooks").glob("*.md")) == []
-        with pytest.raises(NotFoundError):
-            service.get_playbook(reviewer, "guide")
+        first = next((root / "playbooks").glob("*.md")).read_bytes()
         assert service.publish_playbook(reviewer, "guide", "1")["status"] == "published"
         assert service.get_playbook(reviewer, "guide")["body"] == "body"
+        assert [p.read_bytes() for p in (root / "playbooks").glob("*.md")] == [first]
         assert service.deprecate_playbook(reviewer, "guide", "1")["status"] == "deprecated"
     finally:
         index.close()
 
 
-def test_a_different_file_at_the_playbook_path_is_left_alone(tmp_path, monkeypatch):
+@pytest.mark.parametrize("change", [
+    ("\nbody\n", "\nedited by hand\n"),
+    ("---\nbody", "sections:\n  - anchor: __preamble__\n    classification: restricted\n---\nbody"),
+    ("status: ", "owner: someone\nstatus: "),
+])
+def test_an_edited_file_at_the_playbook_path_is_left_alone(tmp_path, monkeypatch, change):
     root, index, service, reviewer = _in_review("sqlite", tmp_path)
     try:
         _fail_next_signal(monkeypatch, index, Crash())
         with pytest.raises(Crash):
             service.publish_playbook(reviewer, "guide", "1")
         path = next((root / "playbooks").glob("*.md"))
-        path.write_text(path.read_text().replace("\nbody\n", "\nedited by hand\n"))
+        edited = path.read_text().replace(*change)
+        assert edited != path.read_text()
+        path.write_text(edited)
         with pytest.raises(ValueError, match="different playbook file"):
             service.publish_playbook(reviewer, "guide", "1")
-        assert "edited by hand" in path.read_text()
+        assert path.read_text() == edited
     finally:
         index.close()
+
+
+def test_a_draft_does_not_hide_a_playbook_published_in_the_vault(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "guide.md").write_text(
+        "---\nplaybook_key: guide\nversion: 1\npublished_at: 2020-01-01\ncollection: policies\n"
+        "zones: [advisory]\nclassification: internal\napproval_status: approved\n---\nlive\n"
+    )
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        service = FirmBrainService(index, gate=ALLOW)
+        author = _caller(collections=["policies", "playbooks"])
+        service.create_playbook_draft(author, "guide", "Guide", "draft", "1", "policies", ["advisory"])
+        assert service.get_playbook(author, "guide")["body"] == "live"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_late_publisher_cannot_revive_a_deprecated_playbook(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        original = service._playbook_gate
+
+        def paused(caller, action, item):
+            monkeypatch.setattr(service, "_playbook_gate", original)
+            service.publish_playbook(reviewer, "guide", "1")
+            service.deprecate_playbook(reviewer, "guide", "1")
+            return original(caller, action, item)
+
+        monkeypatch.setattr(service, "_playbook_gate", paused)
+        with pytest.raises(ValueError):
+            service.publish_playbook(reviewer, "guide", "1")
+        assert service._playbooks()[("guide", "1")]["status"] == "deprecated"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_supersede_that_cannot_write_its_replacement_closes_nothing(tmp_path, monkeypatch, kind):
+    import os
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+
+        def full(_):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(os, "fsync", full)
+        with pytest.raises(OSError):
+            FirmBrainService(index, gate=ALLOW).append_end_record(
+                _caller(), root, "a", supersedes_payload={"note_id": "a2", "body": "new"})
+        assert read_end_records(root) == [] and index.get_end_record("a") is None
+        assert sorted(p.name for p in root.iterdir() if p.is_file()) == ["a.md"]
+    finally:
+        index.close()
+
+
+def test_closure_waits_for_a_sync_holding_the_lock(tmp_path, monkeypatch):
+    import sqlite3
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        original, calls = index.record_end_record, []
+
+        def locked_twice(*args, **kwargs):
+            calls.append(1)
+            if len(calls) < 3:
+                raise sqlite3.OperationalError("database is locked")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(index, "record_end_record", locked_twice)
+        event = FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        assert index.get_end_record("a") == event and len(calls) == 3
+    finally:
+        index.close()
+
+
+def test_concurrent_openers_complete_events_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    _old_database(tmp_path)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for _ in range(10):
+            index = SqliteIndex(tmp_path / "db")
+            index.conn.execute("DELETE FROM metadata WHERE key='note_events_complete'")
+            index.conn.commit()
+            index.close()
+            list(pool.map(lambda _: SqliteIndex(tmp_path / "db").close(), range(4)))
 
 
 def _sync_first(monkeypatch, index, root):
