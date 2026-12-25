@@ -367,7 +367,10 @@ def stage_file(path: Path, text: str) -> Path:
 
 
 def publish_file(temporary: Path, path: Path) -> None:
-    """Give a staged file its name; never overwrite, never leave a partial file."""
+    """Give a staged file its name, whole or not at all, without overwriting.
+
+    Without hard links only writers that come through here are kept from overwriting.
+    """
     try:
         os.link(temporary, path)
     except FileExistsError:
@@ -391,7 +394,12 @@ def publish_file(temporary: Path, path: Path) -> None:
 def file_lock(path: Path):
     """Hold ``path`` exclusively across processes; the system frees it if one dies."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as stream:
+    try:
+        path.open("xb").close()
+    except FileExistsError:
+        pass
+    # Read-only is enough for flock, so another user's lock file does not block this one.
+    with path.open("rb" if fcntl else "a+b") as stream:
         if fcntl:
             fcntl.flock(stream, fcntl.LOCK_EX)
         else:
@@ -400,7 +408,10 @@ def file_lock(path: Path):
         try:
             yield
         finally:
-            if not fcntl:
+            if fcntl:
+                # Explicitly, so a forked child holding the descriptor does not keep the lock.
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            else:
                 stream.seek(0)
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 

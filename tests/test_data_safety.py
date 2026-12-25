@@ -312,6 +312,52 @@ def test_writes_without_hard_links_are_whole_or_absent(tmp_path, monkeypatch, fa
     assert [p.name for p in tmp_path.iterdir()] == ["note.md"] and target.read_text() == "whole"
 
 
+def test_the_lock_is_released_while_a_forked_child_lives(tmp_path):
+    import os
+    import threading
+    from kognos.vault import file_lock
+    if not hasattr(os, "fork"):
+        pytest.skip("needs fork")
+    wait, done = os.pipe()
+    try:
+        with file_lock(tmp_path / "lock"):
+            child = os.fork()
+            if not child:
+                os.read(wait, 1)  # Keeps the inherited descriptor open.
+                os._exit(0)
+        taken = threading.Event()
+
+        def take():
+            with file_lock(tmp_path / "lock"):
+                taken.set()
+
+        threading.Thread(target=take, daemon=True).start()
+        assert taken.wait(5)
+    finally:
+        os.write(done, b"x")
+        os.waitpid(child, 0)
+        os.close(wait)
+        os.close(done)
+
+
+def test_an_existing_lock_file_needs_no_write_access(tmp_path, monkeypatch):
+    from kognos import vault
+    if not vault.fcntl:
+        pytest.skip("Windows locks need write access")
+    lock = tmp_path / "lock"
+    lock.write_bytes(b"")
+    original = Path.open
+
+    def owned_by_another_user(self, mode="r", *args, **kwargs):
+        if self == lock and mode not in ("rb", "xb"):
+            raise PermissionError(str(self))
+        return original(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", owned_by_another_user)
+    with vault.file_lock(lock):
+        pass
+
+
 def test_publishers_of_one_playbook_take_turns(tmp_path, monkeypatch):
     import threading
     root, index, service, reviewer = _in_review("sqlite", tmp_path)
