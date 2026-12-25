@@ -274,6 +274,7 @@ class SqliteIndex:
         self.conn.close()
 
     def _remove(self, note_id: str) -> bool:
+        self.conn.execute("DELETE FROM metadata WHERE key=?", ("retry:" + note_id,))
         exists = self.conn.execute("DELETE FROM notes WHERE note_id=?", (note_id,)).rowcount > 0
         self.conn.execute("DELETE FROM notes_fts WHERE rowid IN (SELECT fts_rowid FROM fts_rows WHERE note_id=?)", (note_id,))
         self.conn.execute("DELETE FROM fts_rows WHERE note_id=?", (note_id,))
@@ -378,7 +379,7 @@ class SqliteIndex:
         with self.conn:
             for table in ("notes", "note_zones", "sections", "notes_fts", "fts_rows", "edges", "vectors", "file_metadata", "end_records"):
                 self.conn.execute(f"DELETE FROM {table}")
-            self.conn.execute("DELETE FROM metadata WHERE key IN ('last_sync_summary', 'embedding_model', 'hash_dimensions', 'parser_version', 'vault_root')")
+            self.conn.execute("DELETE FROM metadata WHERE key IN ('last_sync_summary', 'embedding_model', 'hash_dimensions', 'parser_version', 'vault_root') OR key LIKE 'retry:%'")
         try:
             summary = self.sync_vault(root)
             if summary["failed"]:
@@ -420,6 +421,8 @@ class SqliteIndex:
         summary = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0, "failed": []}
         model_changed = bool(self.embedding_provider and model_row and model_row[0] != self._embedding_signature())
         refresh_failed = False
+        # Notes whose last re-index failed are retried on their own.
+        retry = {r[0][len("retry:"):] for r in self.conn.execute("SELECT key FROM metadata WHERE key LIKE 'retry:%'")}
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
             ledger_conflict = end_records is None
@@ -474,13 +477,13 @@ class SqliteIndex:
                     if old and not old["file_hash"]:
                         raw = self.conn.execute("SELECT raw_text FROM notes WHERE note_id=?", (note_id,)).fetchone()[0]
                         old["file_hash"] = hashlib.sha256(raw.encode()).hexdigest()
-                    if old and old["file_hash"] == digest and not reembed and not reparse:
+                    if old and old["file_hash"] == digest and not reembed and not reparse and note_id not in retry:
                         summary["unchanged"] += 1
                         self._record_file(note_id, stat, data)
                         continue
                     note = load_note(path, root, data=data)
-                    # Same bytes that still parse: only the parser version moved on.
-                    refresh_only = bool(reparse and old and old["file_hash"] == digest and not model_changed)
+                    # Same bytes that still parse: only the parser or the embedding model moved on.
+                    refresh_only = bool(old and old["file_hash"] == digest)
                     preserved = []
                     if old and old["file_hash"] == digest and not self.embedding_provider and not model_row:
                         preserved = [tuple(row) for row in self.conn.execute("SELECT note_id, anchor, embedding_json, norm FROM vectors WHERE note_id=?", (note_id,))]
@@ -498,7 +501,10 @@ class SqliteIndex:
                     summary["updated" if old else "added"] += 1
                 except Exception as exc:
                     if refresh_only:
-                        refresh_failed = True  # Keep the entry and retry on the next sync.
+                        refresh_failed = refresh_failed or reparse
+                        if model_changed:  # Vectors of the old model must not be searched as the new one.
+                            self.conn.execute("DELETE FROM vectors WHERE note_id=?", (note_id,))
+                        self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,'1')", ("retry:" + note_id,))
                     else:
                         self._remove(note_id)
                     summary["failed"].append({"path": path.relative_to(root).as_posix(), "error": str(exc)})

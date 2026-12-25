@@ -677,3 +677,43 @@ def test_a_cursor_bitmap_with_stray_characters_is_rejected(bits):
     from kognos.service import _validate_ranges
     with pytest.raises(ValueError, match="Invalid cursor"):
         _validate_ranges({"lo": 0, "bits": bits}, 10)
+
+
+class _Embedder:
+    dimensions = 2
+
+    def __init__(self, model):
+        self.model_name, self.down, self.calls = model, set(), []
+
+    def embed_texts(self, texts):
+        self.calls.extend(texts)
+        if any(word in text for word in self.down for text in texts):
+            raise RuntimeError("provider down")
+        return [[1.0, 0.0] for _ in texts]
+
+
+@pytest.mark.parametrize("previous", ["old", None])
+def test_notes_stay_indexed_when_the_provider_is_down_during_a_re_embed(tmp_path, previous):
+    root = tmp_path / "vault"
+    root.mkdir()
+    for name in ("a", "b"):
+        _note(root, name, "2020-01-01T00:00:00+00:00")
+    text = (root / "a.md").read_text()
+    (root / "a.md").write_text(text + "\nalpha\n")
+    first = SqliteIndex(tmp_path / "db", embedding_provider=_Embedder(previous) if previous else None,
+                        remote_max_classification="restricted")
+    first.sync_vault(root)
+    first.close()
+    provider = _Embedder("new")
+    provider.down = {"alpha"}
+    index = SqliteIndex(tmp_path / "db", embedding_provider=provider, remote_max_classification="restricted")
+    vectors = lambda: sorted(row[0] for row in index.conn.execute("SELECT DISTINCT note_id FROM vectors"))
+    try:
+        summary = index.sync_vault(root)
+        assert [item["path"] for item in summary["failed"]] == ["a.md"]
+        assert index.get_note("a") and index.get_note("b") and vectors() == ["b"]
+        provider.down, provider.calls = set(), []
+        assert index.sync_vault(root)["failed"] == []
+        assert vectors() == ["a", "b"] and provider.calls and all("alpha" in text for text in provider.calls)
+    finally:
+        index.close()
