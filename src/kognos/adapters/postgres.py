@@ -362,7 +362,8 @@ class PostgresAgeIndexBackend:
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
         notes = [load_note(path, root) for path in vault_paths(root)]
-        self._begin()
+        self._lock_closures()
+        records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
         for table in ('kognos_vectors','kognos_edges','kognos_sections','kognos_notes','kognos_meta','kognos_end_records'):
             self._execute(f'DELETE FROM {table} WHERE graph_name = %s', (self.graph_name,))
         self._cypher('MATCH (n:Note) DETACH DELETE n RETURN count(*)')
@@ -401,6 +402,11 @@ class PostgresAgeIndexBackend:
         # Serialize id assignment and commit order, so a cursor never passes an uncommitted id.
         self._begin()  # Otherwise, on autocommit, the lock ends with its own statement.
         self._execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.graph_name + ':note_events',))
+
+    def _lock_closures(self):
+        # Held to commit. Taken before any row write, so a sync and a closure take turns.
+        self._begin()
+        self._execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.graph_name + ':closures',))
 
     def _record_note_events(self, note):
         from kognos.vault import current_note_events
@@ -514,7 +520,7 @@ class PostgresAgeIndexBackend:
 
     def record_end_record(self, event, replacement=None):
         try:
-            self._begin()
+            self._lock_closures()
             self._execute("INSERT INTO kognos_end_records (graph_name,note_id,event_json) VALUES (%s,%s,%s)", (self.graph_name,event['note_id'],json.dumps(event)))
             if replacement is not None:
                 self.validate_embedding_provider()
@@ -550,7 +556,9 @@ class PostgresAgeIndexBackend:
             ledger_conflict = True
         start = time.perf_counter()
         try:
-            self._begin()  # Before the first row write, so the feed lock never precedes it.
+            self._lock_closures()  # Before the first row write, so the feed lock never precedes it.
+            if not ledger_conflict:
+                records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
             meta = dict(self._execute("SELECT key,value FROM kognos_meta WHERE graph_name = %s", (self.graph_name,)).fetchall())
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()

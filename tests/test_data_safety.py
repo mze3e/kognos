@@ -572,3 +572,28 @@ def test_deprecation_succeeds_when_a_sync_records_the_closure_first(tmp_path, mo
         assert service.deprecate_playbook(reviewer, "guide", "1")["status"] == "deprecated"
     finally:
         index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("operation", ["sync_vault", "rebuild_from_vault"])
+def test_a_closure_recorded_while_the_ledger_is_read_stays_closed(tmp_path, monkeypatch, kind, operation):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        service = FirmBrainService(index, gate=ALLOW)
+        original = index._validated_ledger
+
+        def read_then_close(*args, **kwargs):
+            monkeypatch.setattr(index, "_validated_ledger", original)
+            records = original(*args, **kwargs)
+            service.append_end_record(_caller(), root, "a")
+            return records
+
+        monkeypatch.setattr(index, "_validated_ledger", read_then_close)
+        getattr(index, operation)(root)
+        assert index.get_end_record("a")
+    finally:
+        index.close()

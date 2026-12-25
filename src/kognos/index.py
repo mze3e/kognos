@@ -420,8 +420,11 @@ class SqliteIndex:
         model_changed = bool(self.embedding_provider and model_row and model_row[0] != self._embedding_signature())
         refresh_failed = False
         with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
             ledger_conflict = end_records is None
             if not ledger_conflict:
+                # Read again under the write lock, so a closure recorded meanwhile is not dropped.
+                end_records = read_end_records(root)
                 ledger_ids = {event["note_id"] for event in end_records}
                 for row in self.conn.execute("SELECT note_id FROM end_records").fetchall():
                     if row[0] not in ledger_ids:

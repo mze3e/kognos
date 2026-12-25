@@ -306,6 +306,8 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge,
         records = self._validated_ledger(root, accept_vault=True)
         notes = [load_note(path, root) for path in vault_paths(root)]
         def rebuild():
+            self._lock_closures()
+            records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
             self._run('MATCH (s:KognosSection {index_id: $index_id}) DETACH DELETE s')
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
             for note in notes: self.index_note(note)
@@ -439,8 +441,13 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
             self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**stored, 'event_json': json.dumps(event)})
 
+    def _lock_closures(self):
+        # Writing the node locks it until the transaction ends, so a sync and a closure take turns.
+        self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'closure_lock', 'value': 'held'})
+
     def record_end_record(self, event, replacement=None):
         def write():
+            self._lock_closures()
             if self.get_end_record(event['note_id']): raise ValueError('Note is already closed')
             stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
             self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**stored, 'event_json': json.dumps(event)})
@@ -473,6 +480,10 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             ledger_conflict = True
         start = time.perf_counter()
         def sync():
+            nonlocal records
+            self._lock_closures()
+            if not ledger_conflict:
+                records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
             rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
             meta = {r['key']: r['value'] for r in rows}
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
