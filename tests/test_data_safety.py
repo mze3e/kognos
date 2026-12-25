@@ -1,12 +1,14 @@
 """Failure and upgrade paths that must not lose or strand data."""
 import base64
 import json
+import os
+import threading
 from pathlib import Path
 
 import pytest
 
 from kognos import CatalogFilter, FirmBrainService, SqliteIndex
-from kognos.vault import read_end_records, write_end_record
+from kognos.vault import load_note, read_end_records, write_end_record
 
 from test_step5_opus_fixes import ALLOW, _caller, _live_index
 
@@ -995,4 +997,27 @@ def test_a_clean_sync_clears_a_conflict_reported_while_it_waited(tmp_path, monke
         index.sync_vault(root)
         assert index.stats()["status"] == "ok"
     finally:
+        index.close()
+
+
+@pytest.mark.skipif("postgres" not in BACKENDS, reason="needs PostgreSQL")
+@pytest.mark.parametrize("write", ["index_note", "remove_note"])
+def test_a_note_write_waits_its_turn_behind_a_sync_or_rebuild(tmp_path, write):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index("postgres", tmp_path)
+    holder = type(index)(os.environ["KOGNOS_TEST_POSTGRES_DSN"], graph_name=index.graph_name)
+    try:
+        index.sync_vault(root)
+        argument = load_note(root / "a.md", root) if write == "index_note" else "a"
+        holder._lock_closures()  # A sync or rebuild in progress.
+        done = threading.Event()
+        worker = threading.Thread(target=lambda: (getattr(index, write)(argument), done.set()), daemon=True)
+        worker.start()
+        assert not done.wait(1)  # No row is written until the lock is free.
+        holder._commit()
+        assert done.wait(10)
+    finally:
+        holder.close()
         index.close()
