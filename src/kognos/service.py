@@ -802,7 +802,11 @@ class FirmBrainService:
             # An earlier attempt may have written its record and failed before indexing it.
             done = [item for item in history if _instant(item["recorded_until"]) <= datetime.now(timezone.utc) and _instant(item["valid_to"]) <= datetime.now(timezone.utc)]
             if done:
-                self.index.replace_end_record(min(done, key=lambda item: (_instant(item["valid_to"]), _instant(item["recorded_until"]))))
+                record = min(done, key=lambda item: (_instant(item["valid_to"]), _instant(item["recorded_until"])))
+                if existing is None:  # It never reached the index, so there is no row to replace.
+                    self._record_closure(record)
+                else:
+                    self.index.replace_end_record(record)
                 return
             prior = max(history, key=lambda item: _instant(item["recorded_until"]))
             event["prior_recorded_until"] = prior["recorded_until"]
@@ -901,6 +905,7 @@ class FirmBrainService:
             raise AccessDeniedError("Note outside caller scope")
         decision = decide(self.gate, action="apply", caller=caller, resource=note.note_id, tier=tier, payload=payload)
         # Recorded once a proposal has created its file. Callers cannot choose a row's ID.
+        # It outlives a failed write, so a retry can also match an identical note written since.
         mark = "writing:" + _proposal if _proposal else None
         resumed = bool(mark and self.index.get_proposal(mark))
         existing = self.index.get_note(note.note_id)

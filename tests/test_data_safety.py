@@ -838,3 +838,24 @@ def test_a_retried_early_closure_is_announced_once(tmp_path, monkeypatch, kind):
         assert len([s for s in index.list_signals(0, 1000) if s["event_type"] == "ended"]) == 2
     finally:
         index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_retried_first_closure_reaches_the_index(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+
+        def fail(*args):
+            raise RuntimeError("store down")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(index, "record_end_record", fail)
+            with pytest.raises(RuntimeError):
+                service.deprecate_playbook(reviewer, "guide", "1")
+        assert not index.get_end_record(note_id)
+        service.deprecate_playbook(reviewer, "guide", "1")
+        assert index.get_end_record(note_id)
+        assert len([s for s in index.list_signals(0, 1000) if s["event_type"] == "ended"]) == 1
+    finally:
+        index.close()
