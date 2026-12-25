@@ -506,8 +506,14 @@ class PostgresAgeIndexBackend:
         return dict(kind=row[0], payload=json.loads(row[1]) if isinstance(row[1], str) else row[1], submitted_by=row[2]) if row else None
 
     def replace_end_record(self, event):
-        self._execute("UPDATE kognos_end_records SET event_json=%s WHERE graph_name=%s AND note_id=%s", (json.dumps(event), self.graph_name, event['note_id']))
-        self._commit()
+        try:
+            self._lock_closures()
+            self._execute("UPDATE kognos_end_records SET event_json=%s WHERE graph_name=%s AND note_id=%s", (json.dumps(event), self.graph_name, event['note_id']))
+            self._emit_closure_signal(event)
+            self._commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def get_end_record(self, note_id):
         row = self._execute("SELECT event_json FROM kognos_end_records WHERE graph_name=%s AND note_id=%s", (self.graph_name, note_id)).fetchone()
@@ -618,7 +624,7 @@ class PostgresAgeIndexBackend:
         return summary
 
     def _emit_closure_signal(self, event, closures=None):
-        from kognos.signals import closure_signals_by_note
+        from kognos.signals import closure_signals_by_note, announces
         note = self.get_note(event['note_id']) or {}
         envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
         if not envelope.get('occurred_at'):
@@ -628,7 +634,7 @@ class PostgresAgeIndexBackend:
         if closures is None:
             closures = closure_signals_by_note(self.list_signals(0, 2**31-1))
         row = closures.get(event['note_id'])
-        if row:
+        if row and announces(row, event):
             if not row.get('collection') and envelope.get('collection'):
                 self._execute("UPDATE kognos_signals SET payload=%s WHERE graph_name=%s AND id=%s", (json.dumps(payload), self.graph_name, row['id']))
             return

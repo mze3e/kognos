@@ -198,6 +198,7 @@ class SqliteIndex:
     def replace_end_record(self, event):
         with self.conn:
             self.conn.execute("UPDATE end_records SET valid_to=?, recorded_until=?, event_json=? WHERE note_id=?", (event["valid_to"], event["recorded_until"], json.dumps(event), event["note_id"]))
+            self._emit_closure_signal(event)
 
     def get_end_record(self, note_id):
         row = self.conn.execute("SELECT event_json FROM end_records WHERE note_id=?", (note_id,)).fetchone()
@@ -228,7 +229,7 @@ class SqliteIndex:
         return False
 
     def _emit_closure_signal(self, event, closures=None):
-        from .signals import closure_signals_by_note
+        from .signals import closure_signals_by_note, announces
         note = self.get_note(event["note_id"]) or {}
         envelope = {k: event.get(k) or note.get(k) for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}
         if not envelope.get("occurred_at"):
@@ -238,7 +239,7 @@ class SqliteIndex:
         if closures is None:
             closures = closure_signals_by_note(self.list_signals(0, 2**31-1))
         row = closures.get(event['note_id'])
-        if row:
+        if row and announces(row, event):
             if not row.get('collection') and envelope.get('collection'):
                 self.conn.execute("UPDATE signals SET payload=? WHERE id=?", (payload, row['id']))
             return

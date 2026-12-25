@@ -597,3 +597,83 @@ def test_a_closure_recorded_while_the_ledger_is_read_stays_closed(tmp_path, monk
         assert index.get_end_record("a")
     finally:
         index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_an_early_closure_of_a_planned_one_is_announced(tmp_path, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        item = service.publish_playbook(reviewer, "guide", "1")
+        note_id = item["citation"]["note_id"]
+        service.append_end_record(_caller(collections=["policies", "playbooks"]), root, note_id,
+                                  valid_to="2099-01-01T00:00:00+00:00", recorded_until="2099-01-01T00:00:00+00:00")
+
+        def closures():
+            return [s["payload"]["valid_to"][:4] for s in index.list_signals(0, 1000) if s["event_type"] == "ended"]
+
+        assert closures() == ["2099"]
+        service.deprecate_playbook(reviewer, "guide", "1")
+        assert len(closures()) == 2 and closures()[1] != "2099"
+        index.sync_vault(root)
+        index.sync_vault(root)
+        assert len(closures()) == 2
+    finally:
+        index.close()
+
+
+def test_the_closure_time_is_taken_after_the_gate(tmp_path):
+    from datetime import datetime, timezone
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        returned = []
+
+        def slow(**kwargs):
+            returned.append(datetime.now(timezone.utc))
+            return ALLOW(**kwargs)
+
+        event = FirmBrainService(index, gate=slow).append_end_record(_caller(), root, "a")
+        assert datetime.fromisoformat(event["recorded_until"]) >= returned[0]
+    finally:
+        index.close()
+
+
+def test_a_proposal_whose_completion_failed_can_be_finished(tmp_path, monkeypatch):
+    from kognos.vault import load_note
+    root = tmp_path / "vault"
+    root.mkdir()
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        service = FirmBrainService(index, gate=ALLOW)
+        text = ("---\ncollection: policies\nzones: [advisory]\nclassification: internal\n"
+                "approval_status: approved\nexpires_at: 2099-01-01\n---\nhello\n")
+        note = load_note(root / "new.md", root, data=text.encode())
+        proposal = service.propose(_caller(), "working", {"note_id": "new", "content_hash": note.content_hash,
+                                                          "run_id": "r", "expires_at": "2099-01-01"})["proposalId"]
+
+        def down(_):
+            raise RuntimeError("store down")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(index, "mark_proposal_applied", down)
+            with pytest.raises(RuntimeError):
+                service.apply_proposal(_caller(), proposal, note)
+        assert service.apply_proposal(_caller(), proposal, note)["proposalId"] == proposal
+        with pytest.raises(PermissionError):
+            service.apply_proposal(_caller(), proposal, note)
+        other = load_note(root / "new.md", root, data=(text + "changed\n").encode())
+        with pytest.raises(ValueError, match="cannot be overwritten"):
+            service.apply_writeback(_caller(), "working", other)
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("bits", ["AQ==!!!!", "AQ ==", "#AQ=="])
+def test_a_cursor_bitmap_with_stray_characters_is_rejected(bits):
+    from kognos.service import _validate_ranges
+    with pytest.raises(ValueError, match="Invalid cursor"):
+        _validate_ranges({"lo": 0, "bits": bits}, 10)

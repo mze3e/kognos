@@ -73,7 +73,7 @@ def _validate_ranges(ranges, after):
                 or ranges["lo"] < 0 or ranges["lo"] > after or not isinstance(ranges["bits"], str)):
             raise ValueError("Invalid cursor")
         try:
-            raw = base64.urlsafe_b64decode(ranges["bits"].encode())
+            raw = base64.b64decode(ranges["bits"].encode(), altchars=b"-_", validate=True)
         except Exception as exc:
             raise ValueError("Invalid cursor") from exc
         if len(raw) > _MAX_BITMAP_BYTES:
@@ -863,7 +863,7 @@ class FirmBrainService:
         self.index.record_proposal(proposal_id, kind, {**payload, "_kognita_decision": decision}, caller.caller_id)
         return {"proposalId": proposal_id, **decision}
 
-    def apply_writeback(self, caller: CallerContext, tier: str, note) -> dict:
+    def apply_writeback(self, caller: CallerContext, tier: str, note, *, _written=False) -> dict:
         """Apply a new note to the index after a fresh gate decision."""
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
@@ -893,7 +893,8 @@ class FirmBrainService:
                 or not classification_at_most(fm.classification, caller.max_classification)):
             raise AccessDeniedError("Note outside caller scope")
         decision = decide(self.gate, action="apply", caller=caller, resource=note.note_id, tier=tier, payload=payload)
-        if self.index.get_note(note.note_id) is not None:
+        existing = self.index.get_note(note.note_id)
+        if existing is not None and not (_written and existing["content_hash"] == note.content_hash):
             raise ValueError("Existing notes cannot be overwritten")
         audit_id = str(uuid.uuid4())
         self.index.record_proposal(audit_id, tier, {**payload, "_kognita_decision": decision}, caller.caller_id)
@@ -901,6 +902,8 @@ class FirmBrainService:
         from .vault import load_note, content_hash
         if note.content_hash != content_hash(note.raw_text):
             raise ValueError("Note content hash does not match content")
+        if existing is not None:
+            return {"proposalId": audit_id, **decision}
         root_path = self.index.get_vault_root()
         if not root_path:
             raise ValueError("A synced vault is required")
@@ -931,7 +934,6 @@ class FirmBrainService:
         self._filter(caller)
         payload = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until,
                    "reason": reason, "supersedes_payload": supersedes_payload}
-        started = datetime.now(timezone.utc)
         decision = decide(self.gate, action="append_end_record", caller=caller, resource=note_id, tier="institutional", payload=payload)
         if not hasattr(self.index, "record_end_record") or not hasattr(self.index, "get_end_record"):
             raise NotImplementedError("Index backend does not support end records")
@@ -950,7 +952,7 @@ class FirmBrainService:
         validate_tier("institutional", {"knowledge_lead_approval": decision.get("knowledge_lead_approval")}, caller.caller_id)
         if self.index.get_end_record(note_id) or any(e["note_id"] == note_id for e in read_end_records(root)):
             raise ValueError("Note is already closed")
-        closed_at = started
+        closed_at = datetime.now(timezone.utc)  # After the gate, however long it took.
         valid_to, recorded_until = end_times(note, valid_to, recorded_until, now=closed_at)
         replacement_path = None
         replacement = None
@@ -1048,7 +1050,8 @@ class FirmBrainService:
                 raise AccessDeniedError("Proposal scope does not match note")
         if payload.get("_applied"):
             raise AccessDeniedError("Proposal already applied")
-        result = self.apply_writeback(caller, row["kind"], note)
+        # The proposal is bound to this exact content, so an identical note is its own earlier write.
+        result = self.apply_writeback(caller, row["kind"], note, _written=True)
         self.index.mark_proposal_applied(proposal_id)
         self.index.record_proposal(str(uuid.uuid4()), row["kind"], {**payload, "_applied": True, "_proposal_id": proposal_id, "_applied_note_id": note.note_id, "_applied_content_hash": note.content_hash}, caller.caller_id)
         return {**result, "proposalId": proposal_id}
