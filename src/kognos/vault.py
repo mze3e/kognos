@@ -4,7 +4,15 @@ from __future__ import annotations
 import ast
 import hashlib
 import difflib
+import os
 import re
+import uuid
+from contextlib import contextmanager
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 from dataclasses import fields
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -343,14 +351,87 @@ def current_note_events(notes, *, include_future=False):
     return events
 
 
+def stage_file(path: Path, text: str) -> Path:
+    """Write ``text`` in full beside ``path``, ready for ``publish_file``."""
+    # open("x") rather than mkstemp, so the file gets the usual umask permissions.
+    temporary = path.parent / f".{uuid.uuid4().hex}.tmp"
+    try:
+        with temporary.open("x", encoding="utf-8") as stream:
+            stream.write(text)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+    return temporary
+
+
+def publish_file(temporary: Path, path: Path) -> None:
+    """Give a staged file its name, whole or not at all, without overwriting.
+
+    Without hard links only writers that come through here are kept from overwriting.
+    """
+    try:
+        os.link(temporary, path)
+    except FileExistsError:
+        raise
+    except OSError:  # The filesystem has no hard links.
+        # One writer at a time checks the name is free, then renames a complete file.
+        claim = path.parent / f".{path.name}.claim"
+        try:
+            claim.open("x").close()
+        except FileExistsError as exc:
+            raise OSError(f"Another write of {path.name} is unfinished; remove {claim} if none is running") from exc
+        try:
+            if path.exists():
+                raise FileExistsError(str(path))
+            os.replace(temporary, path)
+        finally:
+            claim.unlink(missing_ok=True)
+
+
+@contextmanager
+def file_lock(path: Path):
+    """Hold ``path`` exclusively across processes; the system frees it if one dies."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    try:
+        path.open("xb").close()
+    except FileExistsError:
+        pass
+    # Read-only is enough for flock, so another user's lock file does not block this one.
+    with path.open("rb" if fcntl else "a+b") as stream:
+        if fcntl:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        else:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            if fcntl:
+                # Explicitly, so a forked child holding the descriptor does not keep the lock.
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            else:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+
+
+def write_new_file(path: Path, text: str) -> None:
+    """Create ``path`` with ``text``; never overwrite, never leave a partial file."""
+    temporary = stage_file(path, text)
+    try:
+        publish_file(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
 def write_end_record(root, event):
     """Create an exclusively created closure ledger entry."""
     import json
     ledger = Path(root).resolve() / ".kognos" / "end-records"
     ledger.mkdir(parents=True, exist_ok=True)
     path = ledger / (hashlib.sha256(event["note_id"].encode()).hexdigest() + ".md")
-    with path.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(event, sort_keys=True) + "\n")
+    write_new_file(path, json.dumps(event, sort_keys=True) + "\n")
     return path
 
 
@@ -395,6 +476,5 @@ def write_linked_end_record(root, event):
     ledger = Path(root).resolve() / ".kognos" / "end-records"
     ledger.mkdir(parents=True, exist_ok=True)
     path = ledger / (hashlib.sha256((event["note_id"] + "\n" + event["recorded_until"]).encode()).hexdigest() + ".md")
-    with path.open("x", encoding="utf-8") as stream:
-        stream.write(json.dumps(event, sort_keys=True) + "\n")
+    write_new_file(path, json.dumps(event, sort_keys=True) + "\n")
     return path

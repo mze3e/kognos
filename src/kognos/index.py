@@ -121,6 +121,19 @@ class SqliteIndex:
             self.conn.execute("INSERT INTO fts_rows SELECT note_id, rowid FROM notes_fts")
         if not self.conn.execute("SELECT 1 FROM note_events_v2 LIMIT 1").fetchone():
             self.conn.execute("INSERT INTO note_events_v2 (seq,note_id,field,timestamp) SELECT seq,note_id,field,timestamp FROM note_events")
+        # Databases from earlier versions hold notes whose events are missing or unscoped.
+        # A cursor read before they are completed would skip or replay them.
+        self.conn.commit()
+        complete = "SELECT 1 FROM metadata WHERE key='note_events_complete'"
+        if not self.conn.execute(complete).fetchone():
+            self.conn.execute("BEGIN IMMEDIATE")  # One opener completes the events; others wait.
+        if not self.conn.execute(complete).fetchone():
+            for note in self.list_signal_notes():
+                try:
+                    self._record_note_events(note)
+                except ValueError:
+                    pass  # An unreadable stored date must not stop the index from opening.
+            self.conn.execute("INSERT INTO metadata VALUES ('note_events_complete','1')")
         self.conn.commit()
 
     def get_note(self, note_id: str) -> dict[str, Any] | None:

@@ -1,0 +1,574 @@
+"""Failure and upgrade paths that must not lose or strand data."""
+import base64
+import json
+from pathlib import Path
+
+import pytest
+
+from kognos import FirmBrainService, SqliteIndex
+from kognos.vault import read_end_records, write_end_record
+
+from test_step5_opus_fixes import ALLOW, _caller, _live_index
+
+BACKENDS = ["sqlite", "postgres", "neo4j"]
+
+
+def _note(root, name, recorded_at):
+    (root / f"{name}.md").write_text(
+        "---\ncollection: policies\nzones: [advisory]\nclassification: internal\n"
+        f"approval_status: approved\nrecorded_at: {recorded_at}\n---\nbody\n"
+    )
+
+
+def _drain(service, cursor):
+    seen = []
+    while True:
+        page = service.list_signals_since(_caller(), cursor)
+        seen += [s["note_id"] for s in page["signals"]]
+        cursor = page["next_cursor"]
+        if not page["has_more"]:
+            return seen, cursor
+
+
+def _old_database(tmp_path):
+    """Three notes with no stored events, as version 0.1.0 left them."""
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    _note(root, "b", "2020-01-01T00:00:00+02:00")  # Later as text, earlier as an instant.
+    _note(root, "c", "2021-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(root)
+    index.conn.execute("DELETE FROM note_events_v2")
+    index.conn.execute("DELETE FROM metadata WHERE key='note_events_complete'")
+    index.conn.commit()
+    index.close()
+    return root
+
+
+@pytest.mark.parametrize("sync_first", [True, False])
+def test_legacy_cursor_reads_exactly_the_unread_notes_after_upgrade(tmp_path, sync_first):
+    root = _old_database(tmp_path)
+    cursor = base64.urlsafe_b64encode(json.dumps(["2020-01-01T00:00:00+00:00", "a", "recorded_at"]).encode()).decode()
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        if sync_first:
+            index.sync_vault(root)
+        service = FirmBrainService(index)
+        before, cursor = _drain(service, cursor)
+        index.sync_vault(root)
+        after, _ = _drain(service, cursor)
+        assert (sorted(before), after) == (["b", "c"], [])
+    finally:
+        index.close()
+
+
+def test_unscoped_events_are_scoped_before_a_cursor_reads_them(tmp_path):
+    root = _old_database(tmp_path)
+    index = SqliteIndex(tmp_path / "db")
+    index.conn.execute("UPDATE note_events_v2 SET scope=NULL")
+    index.conn.execute("DELETE FROM metadata WHERE key='note_events_complete'")
+    index.conn.commit()
+    index.close()
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        service = FirmBrainService(index)
+        first, cursor = _drain(service, None)
+        index.sync_vault(root)
+        again, _ = _drain(service, cursor)
+        assert (sorted(first), again) == (["a", "b", "c"], [])
+    finally:
+        index.close()
+
+
+def test_failed_ledger_write_leaves_nothing_behind(tmp_path, monkeypatch):
+    import os
+    event = {"note_id": "a", "valid_to": "2020-01-01", "recorded_until": "2020-01-01"}
+
+    def full(_):
+        raise OSError("disk full")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(os, "fsync", full)
+        with pytest.raises(OSError):
+            write_end_record(tmp_path, event)
+    assert read_end_records(tmp_path) == []
+    assert list((tmp_path / ".kognos" / "end-records").iterdir()) == []
+    write_end_record(tmp_path, event)
+    with pytest.raises(FileExistsError):
+        write_end_record(tmp_path, {**event, "valid_to": "2021-01-01"})
+    assert read_end_records(tmp_path)[0]["valid_to"] == "2020-01-01"
+
+
+def _in_review(kind, tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    index = _live_index(kind, tmp_path)
+    index.sync_vault(root)
+    service = FirmBrainService(index, gate=ALLOW)
+    author = _caller(collections=["policies", "playbooks"])
+    reviewer = _caller(caller_id="reviewer", collections=["policies", "playbooks"])
+    service.create_playbook_draft(author, "guide", "Guide", "body", "1", "policies", ["advisory"])
+    service.submit_playbook_for_review(author, "guide", "1")
+    return root, index, service, reviewer
+
+
+def _fail_next_signal(monkeypatch, index, error):
+    original = index.record_signal
+
+    def once(*args, **kwargs):
+        monkeypatch.setattr(index, "record_signal", original)
+        raise error
+
+    monkeypatch.setattr(index, "record_signal", once)
+
+
+class Crash(BaseException):
+    """Stands for a process that stops between the two writes."""
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("error", [RuntimeError("signal store down"), Crash()])
+def test_publication_recovers_when_the_workflow_write_is_lost(tmp_path, monkeypatch, kind, error):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        _fail_next_signal(monkeypatch, index, error)
+        with pytest.raises(type(error)):
+            service.publish_playbook(reviewer, "guide", "1")
+        first = next((root / "playbooks").glob("*.md")).read_bytes()
+        assert service.publish_playbook(reviewer, "guide", "1")["status"] == "published"
+        assert service.get_playbook(reviewer, "guide")["body"] == "body"
+        assert [p.read_bytes() for p in (root / "playbooks").glob("*.md")] == [first]
+        assert service.deprecate_playbook(reviewer, "guide", "1")["status"] == "deprecated"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("change", [
+    ("\nbody\n", "\nedited by hand\n"),
+    ("---\nbody", "sections:\n  - anchor: __preamble__\n    classification: restricted\n---\nbody"),
+    ("status: ", "owner: someone\nstatus: "),
+])
+def test_an_edited_file_at_the_playbook_path_is_left_alone(tmp_path, monkeypatch, change):
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    try:
+        _fail_next_signal(monkeypatch, index, Crash())
+        with pytest.raises(Crash):
+            service.publish_playbook(reviewer, "guide", "1")
+        path = next((root / "playbooks").glob("*.md"))
+        edited = path.read_text().replace(*change)
+        assert edited != path.read_text()
+        path.write_text(edited)
+        with pytest.raises(ValueError, match="different playbook file"):
+            service.publish_playbook(reviewer, "guide", "1")
+        assert path.read_text() == edited
+    finally:
+        index.close()
+
+
+def test_a_publication_that_cannot_be_indexed_is_not_served_after_a_sync(tmp_path, monkeypatch):
+    from kognos.service import NotFoundError
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    try:
+        def down(_):
+            raise RuntimeError("provider down")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(index, "index_note", down)
+            with pytest.raises(RuntimeError):
+                service.publish_playbook(reviewer, "guide", "1")
+        index.sync_vault(root)
+        with pytest.raises(NotFoundError):
+            service.get_playbook(reviewer, "guide")
+        assert service.publish_playbook(reviewer, "guide", "1")["status"] == "published"
+    finally:
+        index.close()
+
+
+def test_an_unindexed_publication_is_removed_even_if_the_store_is_down(tmp_path, monkeypatch):
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    try:
+        def outage(note):
+            def down(*args):
+                raise RuntimeError("store down")
+
+            monkeypatch.setattr(index, "list_signals", down)
+            raise RuntimeError("index down")
+
+        monkeypatch.setattr(index, "index_note", outage)
+        with pytest.raises(RuntimeError, match="index down"):
+            service.publish_playbook(reviewer, "guide", "1")
+        assert list((root / "playbooks").glob("*.md")) == []
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("change", [
+    ("approver: ", "approver: \"author\" #"),
+    ("published_at: ", "published_at: \"3026-01-01\" #"),
+])
+def test_a_retry_takes_no_approval_details_it_cannot_confirm(tmp_path, monkeypatch, change):
+    import re
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    try:
+        _fail_next_signal(monkeypatch, index, Crash())
+        with pytest.raises(Crash):
+            service.publish_playbook(reviewer, "guide", "1")
+        path = next((root / "playbooks").glob("*.md"))
+        key = change[0]
+        value = "\"author\"" if key.startswith("approver") else "\"3026-01-01T00:00:00+00:00\""
+        path.write_text(re.sub(f"(?m)^{key}.*$", key + value, path.read_text()))
+        with pytest.raises(ValueError, match="different playbook file"):
+            service.publish_playbook(reviewer, "guide", "1")
+        assert service._playbooks()[("guide", "1")]["status"] == "review"
+    finally:
+        index.close()
+
+
+def test_closure_waits_when_the_lock_also_blocks_reads(tmp_path, monkeypatch):
+    import sqlite3
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        record, read, locked = index.record_end_record, index.get_end_record, {"writes": 1, "reads": 0}
+
+        def busy():
+            raise sqlite3.OperationalError("database is locked")
+
+        def write(*args):
+            if locked["writes"]:
+                locked["writes"], locked["reads"] = 0, 1
+                busy()
+            return record(*args)
+
+        def get(note_id):
+            if locked["reads"]:
+                locked["reads"] = 0
+                busy()
+            return read(note_id)
+
+        monkeypatch.setattr(index, "record_end_record", write)
+        monkeypatch.setattr(index, "get_end_record", get)
+        event = FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        assert read("a") == event
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_failure_after_a_sync_imported_the_closure_keeps_it(tmp_path, monkeypatch, kind):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        import kognos.vault
+        publish = kognos.vault.publish_file
+
+        def fails_after_sync(temporary, path):
+            if path.name != "a2.md":
+                return publish(temporary, path)
+            index.sync_vault(root)
+            raise OSError("disk full")
+
+        monkeypatch.setattr(kognos.vault, "publish_file", fails_after_sync)
+        with pytest.raises(OSError):
+            FirmBrainService(index, gate=ALLOW).append_end_record(
+                _caller(), root, "a", supersedes_payload={"note_id": "a2", "body": "new"})
+        assert [e["note_id"] for e in read_end_records(root)] == ["a"]
+        index.sync_vault(root)
+        assert index.get_end_record("a")
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_writes_without_hard_links_are_whole_or_absent(tmp_path, monkeypatch, fails):
+    import os
+    from kognos.vault import write_new_file
+
+    def no_links(*_):
+        raise OSError("no hard links")
+
+    monkeypatch.setattr(os, "link", no_links)
+    target = tmp_path / "note.md"
+    if fails:
+        def stopped(*_):
+            assert not target.exists()
+            raise OSError("stopped")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(os, "replace", stopped)
+            with pytest.raises(OSError, match="stopped"):
+                write_new_file(target, "whole")
+        assert list(tmp_path.iterdir()) == []
+    write_new_file(target, "whole")
+    with pytest.raises(FileExistsError):
+        write_new_file(target, "other")
+    assert [p.name for p in tmp_path.iterdir()] == ["note.md"] and target.read_text() == "whole"
+
+
+def test_the_lock_is_released_while_a_forked_child_lives(tmp_path):
+    import os
+    import threading
+    from kognos.vault import file_lock
+    if not hasattr(os, "fork"):
+        pytest.skip("needs fork")
+    wait, done = os.pipe()
+    try:
+        with file_lock(tmp_path / "lock"):
+            child = os.fork()
+            if not child:
+                os.read(wait, 1)  # Keeps the inherited descriptor open.
+                os._exit(0)
+        taken = threading.Event()
+
+        def take():
+            with file_lock(tmp_path / "lock"):
+                taken.set()
+
+        threading.Thread(target=take, daemon=True).start()
+        assert taken.wait(5)
+    finally:
+        os.write(done, b"x")
+        os.waitpid(child, 0)
+        os.close(wait)
+        os.close(done)
+
+
+def test_an_existing_lock_file_needs_no_write_access(tmp_path, monkeypatch):
+    from kognos import vault
+    if not vault.fcntl:
+        pytest.skip("Windows locks need write access")
+    lock = tmp_path / "lock"
+    lock.write_bytes(b"")
+    original = Path.open
+
+    def owned_by_another_user(self, mode="r", *args, **kwargs):
+        if self == lock and mode not in ("rb", "xb"):
+            raise PermissionError(str(self))
+        return original(self, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", owned_by_another_user)
+    with vault.file_lock(lock):
+        pass
+
+
+def test_publishers_of_one_playbook_take_turns(tmp_path, monkeypatch):
+    import threading
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    index.close()
+    paused, resume, results = threading.Event(), threading.Event(), {}
+
+    def publish(name, pause):
+        own = SqliteIndex(tmp_path / "db")
+        try:
+            publisher = FirmBrainService(own, gate=ALLOW)
+            record = own.record_signal
+
+            def slow(*args):
+                if pause:
+                    paused.set()
+                    resume.wait(10)
+                return record(*args)
+
+            own.record_signal = slow
+            results[name] = publisher.publish_playbook(reviewer, "guide", "1")["status"]
+        except ValueError as exc:
+            results[name] = str(exc)
+        finally:
+            own.close()
+
+    first = threading.Thread(target=publish, args=("first", True))
+    second = threading.Thread(target=publish, args=("second", False))
+    first.start()
+    assert paused.wait(10)
+    second.start()
+    second.join(0.5)
+    assert second.is_alive()  # Waiting for the first to record its publication.
+    resume.set()
+    first.join(10)
+    second.join(10)
+    assert results == {"first": "published", "second": "Invalid playbook transition"}
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_a_closure_of_unknown_outcome_keeps_its_ledger_entry(tmp_path, monkeypatch, unreadable):
+    import sqlite3
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        read = index.get_end_record
+
+        def fail(*args):
+            if unreadable:
+                def lost(_):
+                    raise RuntimeError("connection lost")
+
+                monkeypatch.setattr(index, "get_end_record", lost)
+                raise RuntimeError("connection lost")
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(index, "record_end_record", fail)
+        with pytest.raises((RuntimeError, sqlite3.OperationalError)):
+            FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        assert [e["note_id"] for e in read_end_records(root)] == ["a"]
+        monkeypatch.setattr(index, "get_end_record", read)
+        index.sync_vault(root)
+        assert read("a")
+    finally:
+        index.close()
+
+
+def test_a_draft_does_not_hide_a_playbook_published_in_the_vault(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    (root / "guide.md").write_text(
+        "---\nplaybook_key: guide\nversion: 1\npublished_at: 2020-01-01\ncollection: policies\n"
+        "zones: [advisory]\nclassification: internal\napproval_status: approved\n---\nlive\n"
+    )
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        service = FirmBrainService(index, gate=ALLOW)
+        author = _caller(collections=["policies", "playbooks"])
+        service.create_playbook_draft(author, "guide", "Guide", "draft", "1", "policies", ["advisory"])
+        assert service.get_playbook(author, "guide")["body"] == "live"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_late_publisher_cannot_revive_a_deprecated_playbook(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        original = service._playbook_gate
+
+        def paused(caller, action, item):
+            monkeypatch.setattr(service, "_playbook_gate", original)
+            service.publish_playbook(reviewer, "guide", "1")
+            service.deprecate_playbook(reviewer, "guide", "1")
+            return original(caller, action, item)
+
+        monkeypatch.setattr(service, "_playbook_gate", paused)
+        with pytest.raises(ValueError):
+            service.publish_playbook(reviewer, "guide", "1")
+        assert service._playbooks()[("guide", "1")]["status"] == "deprecated"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_supersede_that_cannot_write_its_replacement_closes_nothing(tmp_path, monkeypatch, kind):
+    import os
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+
+        def full(_):
+            raise OSError("disk full")
+
+        monkeypatch.setattr(os, "fsync", full)
+        with pytest.raises(OSError):
+            FirmBrainService(index, gate=ALLOW).append_end_record(
+                _caller(), root, "a", supersedes_payload={"note_id": "a2", "body": "new"})
+        assert read_end_records(root) == [] and index.get_end_record("a") is None
+        assert sorted(p.name for p in root.iterdir() if p.is_file()) == ["a.md"]
+    finally:
+        index.close()
+
+
+def test_closure_waits_for_a_sync_holding_the_lock(tmp_path, monkeypatch):
+    import sqlite3
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        original, calls = index.record_end_record, []
+
+        def locked_twice(*args, **kwargs):
+            calls.append(1)
+            if len(calls) < 3:
+                raise sqlite3.OperationalError("database is locked")
+            return original(*args, **kwargs)
+
+        monkeypatch.setattr(index, "record_end_record", locked_twice)
+        event = FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        assert index.get_end_record("a") == event and len(calls) == 3
+    finally:
+        index.close()
+
+
+def test_concurrent_openers_complete_events_once(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    _old_database(tmp_path)
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for _ in range(10):
+            index = SqliteIndex(tmp_path / "db")
+            index.conn.execute("DELETE FROM metadata WHERE key='note_events_complete'")
+            index.conn.commit()
+            index.close()
+            list(pool.map(lambda _: SqliteIndex(tmp_path / "db").close(), range(4)))
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        events = [(e["note_id"], e["field"], e["timestamp"]) for e in index.list_note_events()]
+        assert len(events) == len(set(events)) == 3
+    finally:
+        index.close()
+
+
+def _sync_first(monkeypatch, index, root):
+    """Make a sync import the ledger entry just before the closure is recorded."""
+    original = index.record_end_record
+
+    def racing(*args, **kwargs):
+        monkeypatch.setattr(index, "record_end_record", original)
+        index.sync_vault(root)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(index, "record_end_record", racing)
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("replace", [False, True])
+def test_closure_succeeds_when_a_sync_records_it_first(tmp_path, monkeypatch, kind, replace):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        service = FirmBrainService(index, gate=ALLOW)
+        _sync_first(monkeypatch, index, root)
+        payload = {"note_id": "a2", "body": "new"} if replace else None
+        event = service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        assert index.get_end_record("a") == event
+        assert [e["note_id"] for e in read_end_records(root)] == ["a"]
+        assert bool(index.get_note("a2")) is replace
+        kinds = [s["event_type"] for s in index.list_signals(0, 100) if s["event_type"] in ("ended", "superseded")]
+        assert kinds == ["superseded" if replace else "ended"]
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_deprecation_succeeds_when_a_sync_records_the_closure_first(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        service.publish_playbook(reviewer, "guide", "1")
+        _sync_first(monkeypatch, index, root)
+        assert service.deprecate_playbook(reviewer, "guide", "1")["status"] == "deprecated"
+    finally:
+        index.close()
