@@ -966,3 +966,33 @@ def test_a_deprecated_playbook_the_parser_rejects_is_not_served(tmp_path, monkey
             service.get_playbook(reviewer, "guide", include_deprecated=True)
     finally:
         index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_clean_sync_clears_a_conflict_reported_while_it_waited(tmp_path, monkeypatch, kind):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        original = index._validated_ledger
+        ledger = root / ".kognos" / "end-records"
+        (path,) = ledger.glob("*.md")
+        good = path.read_text()
+
+        def check_then_report(*args, **kwargs):
+            monkeypatch.setattr(index, "_validated_ledger", original)
+            records = original(*args, **kwargs)
+            path.write_text("not json")
+            with pytest.raises(ValueError):
+                original(root)  # Another sync sees a damaged ledger.
+            path.write_text(good)
+            return records
+
+        monkeypatch.setattr(index, "_validated_ledger", check_then_report)
+        index.sync_vault(root)
+        assert index.stats()["status"] == "ok"
+    finally:
+        index.close()

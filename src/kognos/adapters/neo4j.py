@@ -488,6 +488,8 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             if not ledger_conflict:
                 try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
                     records = read_unconflicted_end_records(root, self.get_end_record)
+                    # An overlapping sync may have reported a conflict that is gone now.
+                    self._run('MATCH (m:KognosMeta {index_id: $index_id, key: $key}) DELETE m', {'key': 'ledger_error'})
                 except ValueError as exc:
                     records, ledger_conflict, self._ledger_error = [], True, str(exc)
                     self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
