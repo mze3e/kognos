@@ -77,17 +77,19 @@ def test_live_closures_and_step4_regressions(live_backend, tmp_path):
     assert live_backend.filter_catalog(CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal', as_of_valid='2022-12-31', as_of_recorded='2024-01-01'))
     assert not any(row['note_id'] == 'a' for row in live_backend.filter_catalog(CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal', as_of_valid='2023-01-01', as_of_recorded='2024-01-01')))
     live_backend.get_sections('b')
-    hits = live_backend.neighbours('a', filters=scope)
-    if hits:
-        citation = hits[0].citations[0]
-        for key in ('path', 'source_ref', 'approval_status', 'source_kind'):
-            assert key in citation
+    assert live_backend.neighbours('a', filters=scope) == []  # Closed today.
+    before = CatalogFilter(collections=['policies'], zones=['advisory'], max_classification='internal', as_of_valid='2022-12-31', as_of_recorded='2023-12-31')
+    hits = live_backend.neighbours('a', filters=before)
+    assert [hit.note_id for hit in hits] == ['b']
+    citation = hits[0].citations[0]
+    for key in ('path', 'source_ref', 'approval_status', 'source_kind'):
+        assert key in citation
     if hasattr(live_backend, 'conn'):
         from kognos.adapters.postgres import PostgresAgeIndexBackend
         other = PostgresAgeIndexBackend(dsn=__import__('os').environ['KOGNOS_TEST_POSTGRES_DSN'], graph_name=live_backend.graph_name)
         try:
             other.get_sections('b')
-            assert other.neighbours('a') == []
+            assert [hit.note_id for hit in other.neighbours('a', filters=before)] == [hit.note_id for hit in hits]
         finally:
             other.close()
     if hasattr(live_backend, 'driver'):
@@ -116,9 +118,11 @@ def test_live_postgres_rollback_and_non_superuser(live_backend):
     live_backend.conn.execute('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kognos_reader')
     live_backend.conn.execute('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kognos_reader')
     live_backend.conn.commit()
-    role = 'kognos_reader'
+    reader = os.environ.get('KOGNOS_TEST_POSTGRES_READER_DSN')
+    if not reader:
+        pytest.skip('KOGNOS_TEST_POSTGRES_READER_DSN is not set')
     try:
-        other = PostgresAgeIndexBackend(dsn=os.environ['KOGNOS_TEST_POSTGRES_DSN'].replace('ubuntu', role) if 'ubuntu' in os.environ['KOGNOS_TEST_POSTGRES_DSN'] else f"postgresql://{role}@127.0.0.1:5432/kognos", graph_name=live_backend.graph_name)
+        other = PostgresAgeIndexBackend(dsn=reader, graph_name=live_backend.graph_name)
     except Exception as exc:
         pytest.fail(f'non-superuser connect failed: {exc}')
     try:
