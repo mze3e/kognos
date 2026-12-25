@@ -410,6 +410,7 @@ class FirmBrainService:
         # Cursors created before scoped watermarks keep their original semantics.
         scoped_notes = scoped and (not cursor or "note_scopes" in state)
         note_deferred = {}
+        newest = {(event.get("scope"), event_key(event)): event["seq"] for event in stored}
         for event in stored:
             scope = event.get("scope")
             key = scope or json.dumps([None, [], None, None], separators=(",", ":"))
@@ -440,7 +441,9 @@ class FirmBrainService:
                         and classification_at_most(classification, caller.max_classification)
                         and (approval == "approved" or caller.allow_drafts and approval == "draft")):
                     item = None
-            if item and (not as_of or _instant(item["timestamp"]) <= instant):
+            if newest[(event.get("scope"), event_key(event))] != event["seq"]:
+                deferred.discard(event["seq"])  # Re-approved since; only the newest is news.
+            elif item and (not as_of or _instant(item["timestamp"]) <= instant):
                 if len(legacy) == limit:
                     more_notes = True
                     break
@@ -721,12 +724,11 @@ class FirmBrainService:
             decision = self._playbook_gate(caller, "deprecate_playbook", item)
             item.update(deprecation_reason=reason, deprecation_decision_id=decision["decision_id"], deprecation_evidence_id=decision["evidence_id"])
         item["status"] = target
-        with self._playbook_lock(key, version, target):
+        with self._playbook_lock(key, version):
             # The gate ran unlocked, so the workflow may have moved on since it was read.
-            if target in ("published", "deprecated"):
-                current = self._playbooks().get((key, version))
-                if current and current.get("status") != expected:
-                    raise ValueError("Invalid playbook transition")
+            current = self._playbooks().get((key, version))
+            if current and current.get("status") != expected:
+                raise ValueError("Invalid playbook transition")
             if target == "deprecated":
                 item.pop("body", None)
                 self._close_published_playbook(caller, item, reason)
@@ -736,8 +738,8 @@ class FirmBrainService:
             saved = {k: saved[k] for k in ("key", "version", "status") if k in saved}
         return saved
 
-    def _playbook_lock(self, key, version, target):
-        root = self.index.get_vault_root() if target in ("published", "deprecated") else None
+    def _playbook_lock(self, key, version):
+        root = self.index.get_vault_root()
         if not root:
             return nullcontext()
         return self._vault_lock(root, key + "\0" + version)
@@ -815,7 +817,10 @@ class FirmBrainService:
             prior = max(history, key=lambda item: _instant(item["recorded_until"]))
             event["prior_recorded_until"] = prior["recorded_until"]
             write_linked_end_record(root, event)
-            self.index.replace_end_record(event)
+            if existing is None:  # The planned closure never reached the index.
+                self._record_closure(event)
+            else:
+                self.index.replace_end_record(event)
         else:
             write_end_record(root, event)
             self._record_closure(event)
@@ -1059,6 +1064,8 @@ class FirmBrainService:
     def apply_proposal(self, caller, proposal_id, note):
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         root = self.index.get_vault_root()
+        if not self.index.get_proposal(proposal_id):  # Before locking, so an unknown ID leaves no lock file.
+            raise NotFoundError("Proposal unavailable")
         # One apply of a proposal at a time; the row is read again once it is ours.
         with self._vault_lock(root, "proposal\0" + str(proposal_id)) if root else nullcontext():
             row = self.index.get_proposal(proposal_id)

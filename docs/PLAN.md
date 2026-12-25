@@ -103,7 +103,7 @@ A supplied content hash is metadata; when absent Kognos calculates a SHA-256 has
 
 ## Access, time and write-back
 
-Ordinary notes in the playbooks collection cannot be added or superseded through the service. A closure time may be up to five minutes before the call completes. Collection and zone entitlements, approval status, and document and section classification ceilings constrain retrieval. Empty collection or zone entitlements fail closed. Valid and recorded time each default to the current instant; explicit as-of values support historical queries. Signals paginate with a cursor. The feed announces playbook changes without the playbook text; `get_playbook` returns the current vault sections that the caller may read. These controls depend on a trusted caller context and do not replace authentication at the proxy.
+Ordinary notes in the playbooks collection cannot be added or superseded through the service. When a note is closed, `recorded_until` may be at most five minutes in the past; `valid_to` may be earlier. Collection and zone entitlements, approval status, and document and section classification ceilings constrain retrieval. Empty collection or zone entitlements fail closed. Valid and recorded time each default to the current instant; explicit as-of values support historical queries. Signals paginate with a cursor. The feed announces playbook changes without the playbook text; `get_playbook` returns the current vault sections that the caller may read. These controls depend on a trusted caller context and do not replace authentication at the proxy.
 
 Note-event cursors retain skipped events so that later access changes and later as-of times can reveal them. New cursors retain durable signals outside the caller's scope for later access changes. Cursors created by earlier versions may have discarded those signals and must be restarted to recover them. Note events record their visibility scope at indexing time; a scope or approval change receives a new sequence so it can be delivered once to eligible callers. New cursors retain per-scope watermarks, allowing wider access to recover earlier events without listing every inaccessible ID.
 
@@ -116,7 +116,7 @@ A cursor holds one entry for each visible scope (collection, zones, classificati
 | Institutional | Knowledge-lead approval before publication. |
 | Verified fact | Source reference and verification before publication. |
 
-The current service records proposals and enforces the lock; the tier-specific review gates and vault publication are integration work, not implemented validation guarantees.
+The current service records proposals, enforces the lock, checks the evidence each tier requires, asks the gate again when a proposal is applied and then writes the note to the vault. The gate itself is supplied by the integration.
 
 ## Kognita integration points
 

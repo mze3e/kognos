@@ -12,9 +12,9 @@ kognos doctor --vault ./vault --db ./kognos.sqlite3
 kognos index --vault ./vault --db ./kognos.sqlite3
 ```
 
-Ordinary notes in the playbooks collection cannot be added or superseded through the service. A closure time may be up to five minutes before the call completes.
+Ordinary notes in the playbooks collection cannot be added or superseded through the service. When a note is closed, `recorded_until` may be at most five minutes in the past; `valid_to` may be earlier.
 
-The Firm Brain contract has nine tools: `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. Mount the dispatcher behind Kognita's MCP proxy and supply a trusted caller context. Missing or unauthorized passages and playbooks raise `NotFoundError`; missing entitlements raise `AccessDeniedError`; locked proposals raise `ProposeLockedError`. Proposals never change vault files.
+The Firm Brain contract has nine tools: `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. Mount the dispatcher behind Kognita's MCP proxy and supply a trusted caller context. Missing or unauthorized passages and playbooks raise `NotFoundError`; missing entitlements raise `AccessDeniedError`; locked proposals raise `ProposeLockedError`. `propose` never changes vault files; applying an approved proposal with `apply_proposal` writes one.
 
 `get_passage` in grep mode takes a restricted regular expression of up to 256 characters. The characters `+ * { ? (` are rejected anywhere in the query, including when escaped or inside a character class, so that a query cannot cause runaway backtracking. Use `|` for alternatives, such as `invoice|receipt`. `get_context_pack` accepts up to 4096 characters each for `purpose`, `entity` and `query`, and text search uses the first 64 distinct words.
 
@@ -45,7 +45,7 @@ Python 3.12 or later and SQLite with FTS5 are required. For a local checkout use
 
 ## Retrieval and indexing
 
-`kognos index --vault ./vault --db ./kognos.sqlite3` incrementally applies changes and deletions. Failures remove stale notes, appear in the sync summary and health status, and produce a nonzero exit status. `--rebuild` replaces the index; use `--drop-vectors` with it to explicitly discard existing vectors. `--vectorize` enables deterministic local hash embeddings, which subsequent CLI syncs restore automatically.
+`kognos index --vault ./vault --db ./kognos.sqlite3` incrementally applies changes and deletions. Changed notes that fail to index are removed, unchanged notes that fail to re-embed are kept, and both appear in the sync summary and health status, and produce a nonzero exit status. `--rebuild` replaces the index; use `--drop-vectors` with it to explicitly discard existing vectors. `--vectorize` enables deterministic local hash embeddings, which subsequent CLI syncs restore automatically.
 
 Context packs combine FTS5 and cosine retrieval using reciprocal rank fusion. Citations include vault-relative paths, section anchors, snippets, and score breakdowns. Vector search excludes zero and negative similarity and supports `min_score` on the index API. Indexes track parser versions and reindex when they change.
 
@@ -65,7 +65,7 @@ registry = EntityRegistry("kognos.sqlite3")
 queue = ReviewQueue("kognos.sqlite3")
 note = load_note("vault/client.md", "vault")
 pipeline = IngestionPipeline(load_ontology_pack(), registry, queue)
-result = pipeline.ingest(note, "deep", extraction={"entities": [], "relations": []})
+result = pipeline.ingest(note, "deep", extraction={"entities": [], "relations": []}, submitted_by="analyst")
 print(result.approval_status, result.review_id)
 registry.close()
 queue.close()
@@ -77,7 +77,7 @@ Review listing and decisions require a trusted `CallerContext` with matching col
 
 ```bash
 kognos validate ./vault/client.md --vault ./vault
-kognos ingest ./vault/client.md --vault ./vault --db ./kognos.sqlite3 --mode deep --extraction ./candidates.json
+kognos ingest ./vault/client.md --vault ./vault --db ./kognos.sqlite3 --mode deep --extraction ./candidates.json --actor analyst
 kognos review --db ./kognos.sqlite3 --caller reviewer --collection policies --zone advisory --ceiling confidential
 ```
 
@@ -87,5 +87,7 @@ Install `kognos[postgres]` for the PostgreSQL adapter, which requires PostgreSQL
 
 Install `kognos[neo4j]` for the Neo4j adapter and construct `Neo4jIndexBackend` with a URI and authentication or an existing driver. Both adapters support indexing, scoped retrieval, vector search, and graph traversal. The `create_index_backend` factory can construct either adapter.
 
+
+## Approvals
 
 Kognita HUMAN_APPROVAL is a hold, not permission to execute. A trusted gate must verify a non-empty approval ID, approved status, any supplied expiry, and the exact canonical payload hash before Kognos accepts it. Pending, marked, rejected, expired, missing, and mismatched approvals are denied. ALLOW decisions require decision and evidence IDs.

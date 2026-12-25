@@ -430,7 +430,7 @@ class PostgresAgeIndexBackend:
 
     def list_signal_notes(self):
         rows = self._execute("SELECT note_id FROM kognos_notes WHERE graph_name = %s AND ontology_class = %s ORDER BY note_id", (self.graph_name, 'Signal')).fetchall()
-        return [self.get_note(row[0]) for row in rows]
+        return [note for row in rows if (note := self.get_note(row[0]))]  # One may be removed between the reads.
 
     def list_signals(self, after_id=0, limit=50):
         rows = self._execute("SELECT id,event_type,payload,created_at FROM kognos_signals WHERE graph_name = %s AND id > %s ORDER BY id LIMIT %s", (self.graph_name, after_id, limit)).fetchall()
