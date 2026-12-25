@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from kognos import CatalogFilter, FirmBrainService, SqliteIndex
+from kognos import vault
 from kognos.service import NotFoundError
 from kognos.vault import load_note, read_end_records, write_end_record
 
@@ -1087,6 +1088,27 @@ def test_deprecating_over_an_unsynced_planned_closure_stops_serving(tmp_path, ki
         write_end_record(root, {"note_id": note_id, "valid_to": later, "recorded_until": later})
         service.deprecate_playbook(reviewer, "guide", "1")
         assert index.get_end_record(note_id)
+        caller = _caller(collections=["policies", "playbooks"])
+        assert not service.get_context_pack(caller, "research", query="body")["passages"]
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_deprecating_survives_a_sync_that_imports_the_planned_closure_meanwhile(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+        later = "2099-01-01T00:00:00+00:00"
+        write_end_record(root, {"note_id": note_id, "valid_to": later, "recorded_until": later})
+        original = vault.write_linked_end_record
+
+        def sync_first(*args):
+            index.sync_vault(root)  # Another caller's sync, before this closure is written.
+            return original(*args)
+
+        monkeypatch.setattr(vault, "write_linked_end_record", sync_first)
+        service.deprecate_playbook(reviewer, "guide", "1")
         caller = _caller(collections=["policies", "playbooks"])
         assert not service.get_context_pack(caller, "research", query="body")["passages"]
     finally:

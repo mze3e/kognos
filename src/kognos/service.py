@@ -818,7 +818,12 @@ class FirmBrainService:
             event["prior_recorded_until"] = prior["recorded_until"]
             write_linked_end_record(root, event)
             if existing is None:  # The planned closure never reached the index.
-                self._record_closure(event)
+                try:
+                    self._record_closure(event)
+                except Exception:
+                    if self.index.get_end_record(note_id) is None:
+                        raise
+                    self.index.replace_end_record(event)  # A sync imported the planned closure meanwhile.
             else:
                 self.index.replace_end_record(event)
         else:
