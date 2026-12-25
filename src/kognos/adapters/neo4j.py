@@ -230,8 +230,8 @@ SET n = {index_id: $index_id, note_id: $note_id, indexed: false} RETURN existed'
         p.update(terms=search_terms(query.lower()), limit=limit)
         rows = self._run('''MATCH (n:KognosNote {index_id: $index_id})-[:HAS_SECTION]->(s:KognosSection {index_id: $index_id}) WHERE n.indexed = true AND ''' + _SCOPE + '''
 AND s.classification IN $classifications AND any(term IN $terms WHERE toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')) CONTAINS term)
-RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, n.expires_at AS expires_at, reduce(score = 0, term IN $terms | score + size(split(toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')), term)) - 1) * 1.0 AS score ORDER BY score DESC, note_id, anchor''', p)
-        return [SearchHit(**{k: v for k, v in r.items() if k != 'expires_at'}) for r in rows if self._unexpired(r)][:limit]
+RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, n.expires_at AS expires_at, n.raw_text AS raw_text, reduce(score = 0, term IN $terms | score + size(split(toLower(coalesce(n.title, '') + ' ' + coalesce(s.heading, '') + ' ' + coalesce(s.body, '')), term)) - 1) * 1.0 AS score ORDER BY score DESC, note_id, anchor''', p)
+        return [SearchHit(**{k: v for k, v in r.items() if k not in ('expires_at', 'raw_text')}) for r in rows if self._unexpired(r) and self._parses(r)][:limit]
 
     def search_vector(self, vector, filters=None, limit=10, min_score=0.0, model_signature=None):
         if not math.isfinite(min_score): raise ValueError('Invalid minimum score')
@@ -248,8 +248,8 @@ WITH n, s, reduce(dot = 0.0, i IN range(0, size($vector)-1) | dot + $vector[i] *
 reduce(a = 0.0, x IN $vector | a + x*x) AS qnorm, reduce(a = 0.0, x IN s.embedding | a + x*x) AS snorm
 WHERE qnorm > 0 AND snorm > 0
 WITH n, s, dot / sqrt(qnorm * snorm) AS score WHERE score > 0 AND score >= $min_score
-RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, n.expires_at AS expires_at, score ORDER BY score DESC, note_id, anchor''', p)
-        return [SearchHit(**{k: v for k, v in r.items() if k != 'expires_at'}) for r in rows if self._unexpired(r)][:limit]
+RETURN n.note_id AS note_id, n.path AS path, s.anchor AS anchor, n.title AS title, s.classification AS classification, n.content_hash AS content_hash, s.body AS body, n.expires_at AS expires_at, n.raw_text AS raw_text, score ORDER BY score DESC, note_id, anchor''', p)
+        return [SearchHit(**{k: v for k, v in r.items() if k not in ('expires_at', 'raw_text')}) for r in rows if self._unexpired(r) and self._parses(r)][:limit]
 
     def neighbours(self, note_id, max_hops=1, depth=None, filters=None, direction='out', link_types=None, relation=None):
         if relation is not None:
@@ -272,6 +272,8 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge,
             source, target, edge = row['source'], row['target'], row['edge']
             if not self._unexpired({'expires_at': row.get('source_expiry') or source.get('expires_at')}) or not self._unexpired({'expires_at': row.get('target_expiry') or target.get('expires_at')}):
                 continue
+            if not (self._parses(source) and self._parses(target)):
+                continue  # As the catalogue does: a note this version cannot read is not served.
             e = dict(source_id=source['note_id'], target_id=target['note_id'], relation=edge['link_type'], classification=edge['classification'], anchor=edge['anchor'])
             if direction in ('out', 'both'): arcs.setdefault(source['note_id'], []).append((target['note_id'], e, source))
             if direction in ('in', 'both'): arcs.setdefault(target['note_id'], []).append((source['note_id'], e, source))
@@ -476,8 +478,10 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             records = []
             ledger_conflict = True
         start = time.perf_counter()
+        conflicted = ledger_conflict
         def sync():
             nonlocal records, ledger_conflict
+            ledger_conflict = conflicted  # A retried transaction must record its own finding again.
             self._lock_closures()
             if not ledger_conflict:
                 try:  # Read and check again under the lock, so no committed closure is dropped or replaced.

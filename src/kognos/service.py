@@ -730,7 +730,11 @@ class FirmBrainService:
             if target == "deprecated":
                 item.pop("body", None)
                 self._close_published_playbook(caller, item, reason)
-            return self._save_playbook(caller, item)
+            saved = self._save_playbook(caller, item)
+        if target == "review" and not caller.allow_drafts:
+            # Unpublished text is only for callers allowed to read drafts.
+            saved = {k: v for k, v in saved.items() if k != "body"}
+        return saved
 
     def _playbook_lock(self, key, version, target):
         root = self.index.get_vault_root() if target in ("published", "deprecated") else None
