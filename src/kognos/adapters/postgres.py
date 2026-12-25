@@ -12,7 +12,7 @@ from typing import Any
 
 from ..index import PARSER_VERSION, search_terms
 from ..models import CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records
+from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records, read_unconflicted_end_records
 
 
 def _iso_out(val):
@@ -361,8 +361,9 @@ class PostgresAgeIndexBackend:
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
+        self._lock_closures()
         notes = [load_note(path, root) for path in vault_paths(root)]
-        self._begin()
+        records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
         for table in ('kognos_vectors','kognos_edges','kognos_sections','kognos_notes','kognos_meta','kognos_end_records'):
             self._execute(f'DELETE FROM {table} WHERE graph_name = %s', (self.graph_name,))
         self._cypher('MATCH (n:Note) DETACH DELETE n RETURN count(*)')
@@ -401,6 +402,11 @@ class PostgresAgeIndexBackend:
         # Serialize id assignment and commit order, so a cursor never passes an uncommitted id.
         self._begin()  # Otherwise, on autocommit, the lock ends with its own statement.
         self._execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.graph_name + ':note_events',))
+
+    def _lock_closures(self):
+        # Held to commit. Taken before any row write, so a sync and a closure take turns.
+        self._begin()
+        self._execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (self.graph_name + ':closures',))
 
     def _record_note_events(self, note):
         from kognos.vault import current_note_events
@@ -457,14 +463,7 @@ class PostgresAgeIndexBackend:
 
     def _validated_ledger(self, root, *, accept_vault=False):
         try:
-            records = read_end_records(root)
-            if not accept_vault:
-                for event in records:
-                    existing = self.get_end_record(event['note_id'])
-                    if existing and existing != event:
-                        from kognos.vault import read_end_record_history
-                        if existing not in read_end_record_history(root).get(event['note_id'], []):
-                            raise ValueError('Conflicting end records')
+            records = read_end_records(root) if accept_vault else read_unconflicted_end_records(root, self.get_end_record)
         except Exception as exc:
             self._ledger_error = str(exc)
             try:
@@ -500,8 +499,14 @@ class PostgresAgeIndexBackend:
         return dict(kind=row[0], payload=json.loads(row[1]) if isinstance(row[1], str) else row[1], submitted_by=row[2]) if row else None
 
     def replace_end_record(self, event):
-        self._execute("UPDATE kognos_end_records SET event_json=%s WHERE graph_name=%s AND note_id=%s", (json.dumps(event), self.graph_name, event['note_id']))
-        self._commit()
+        try:
+            self._lock_closures()
+            self._execute("UPDATE kognos_end_records SET event_json=%s WHERE graph_name=%s AND note_id=%s", (json.dumps(event), self.graph_name, event['note_id']))
+            self._emit_closure_signal(event)
+            self._commit()
+        except Exception:
+            self.conn.rollback()
+            raise
 
     def get_end_record(self, note_id):
         row = self._execute("SELECT event_json FROM kognos_end_records WHERE graph_name=%s AND note_id=%s", (self.graph_name, note_id)).fetchone()
@@ -514,7 +519,7 @@ class PostgresAgeIndexBackend:
 
     def record_end_record(self, event, replacement=None):
         try:
-            self._begin()
+            self._lock_closures()
             self._execute("INSERT INTO kognos_end_records (graph_name,note_id,event_json) VALUES (%s,%s,%s)", (self.graph_name,event['note_id'],json.dumps(event)))
             if replacement is not None:
                 self.validate_embedding_provider()
@@ -550,7 +555,13 @@ class PostgresAgeIndexBackend:
             ledger_conflict = True
         start = time.perf_counter()
         try:
-            self._begin()  # Before the first row write, so the feed lock never precedes it.
+            self._lock_closures()  # Before the first row write, so the feed lock never precedes it.
+            if not ledger_conflict:
+                try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
+                    records = read_unconflicted_end_records(root, self.get_end_record)
+                except ValueError as exc:
+                    records, ledger_conflict, self._ledger_error = [], True, str(exc)
+                    self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name, 'ledger_error', str(exc)))
             meta = dict(self._execute("SELECT key,value FROM kognos_meta WHERE graph_name = %s", (self.graph_name,)).fetchall())
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
@@ -610,7 +621,7 @@ class PostgresAgeIndexBackend:
         return summary
 
     def _emit_closure_signal(self, event, closures=None):
-        from kognos.signals import closure_signals_by_note
+        from kognos.signals import closure_signals_by_note, announces
         note = self.get_note(event['note_id']) or {}
         envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
         if not envelope.get('occurred_at'):
@@ -620,7 +631,7 @@ class PostgresAgeIndexBackend:
         if closures is None:
             closures = closure_signals_by_note(self.list_signals(0, 2**31-1))
         row = closures.get(event['note_id'])
-        if row:
+        if row and announces(row, event):
             if not row.get('collection') and envelope.get('collection'):
                 self._execute("UPDATE kognos_signals SET payload=%s WHERE graph_name=%s AND id=%s", (json.dumps(payload), self.graph_name, row['id']))
             return

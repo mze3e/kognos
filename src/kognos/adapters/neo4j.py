@@ -13,7 +13,7 @@ from typing import Any
 
 from ..index import PARSER_VERSION, search_terms
 from ..models import CLASSIFICATIONS, CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, parse_front_matter, vault_paths, read_end_records
+from ..vault import _instant, extract_links, load_note, parse_front_matter, vault_paths, read_end_records, read_unconflicted_end_records
 
 
 # All values, including authorization parameters, are supplied separately to Cypher.
@@ -304,8 +304,10 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge,
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
-        notes = [load_note(path, root) for path in vault_paths(root)]
         def rebuild():
+            self._lock_closures()
+            notes = [load_note(path, root) for path in vault_paths(root)]
+            records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
             self._run('MATCH (s:KognosSection {index_id: $index_id}) DETACH DELETE s')
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
             for note in notes: self.index_note(note)
@@ -391,14 +393,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
 
     def _validated_ledger(self, root, *, accept_vault=False):
         try:
-            records = read_end_records(root)
-            if not accept_vault:
-                for event in records:
-                    existing = self.get_end_record(event['note_id'])
-                    if existing and existing != event:
-                        from kognos.vault import read_end_record_history
-                        if existing not in read_end_record_history(root).get(event['note_id'], []):
-                            raise ValueError('Conflicting end records')
+            records = read_end_records(root) if accept_vault else read_unconflicted_end_records(root, self.get_end_record)
         except Exception as exc:
             self._ledger_error = str(exc)
             self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
@@ -426,8 +421,12 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         return item
 
     def replace_end_record(self, event):
-        stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
-        self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) SET e.valid_to = $valid_to, e.recorded_until = $recorded_until, e.event_json = $event_json', {**stored, 'event_json': json.dumps(event)})
+        def write():
+            self._lock_closures()
+            stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
+            self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) SET e.valid_to = $valid_to, e.recorded_until = $recorded_until, e.event_json = $event_json', {**stored, 'event_json': json.dumps(event)})
+            self._emit_closure_signal(event)
+        return self._transaction(write)
 
     def get_end_record(self, note_id):
         rows = self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) RETURN e.event_json AS event_json', {'note_id': note_id})
@@ -439,8 +438,13 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
             self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**stored, 'event_json': json.dumps(event)})
 
+    def _lock_closures(self):
+        # Writing the node locks it until the transaction ends, so a sync and a closure take turns.
+        self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'closure_lock', 'value': 'held'})
+
     def record_end_record(self, event, replacement=None):
         def write():
+            self._lock_closures()
             if self.get_end_record(event['note_id']): raise ValueError('Note is already closed')
             stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
             self._run('CREATE (e:KognosEndRecord {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until, event_json: $event_json})', {**stored, 'event_json': json.dumps(event)})
@@ -473,6 +477,14 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             ledger_conflict = True
         start = time.perf_counter()
         def sync():
+            nonlocal records, ledger_conflict
+            self._lock_closures()
+            if not ledger_conflict:
+                try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
+                    records = read_unconflicted_end_records(root, self.get_end_record)
+                except ValueError as exc:
+                    records, ledger_conflict, self._ledger_error = [], True, str(exc)
+                    self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
             rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
             meta = {r['key']: r['value'] for r in rows}
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
@@ -527,7 +539,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         return summary
 
     def _emit_closure_signal(self, event, closures=None):
-        from kognos.signals import closure_signals_by_note
+        from kognos.signals import closure_signals_by_note, announces
         note = self.get_note(event['note_id']) or {}
         envelope = {k: event.get(k) or note.get(k) for k in ('collection', 'zones', 'classification', 'approval_status', 'occurred_at')}
         if not envelope.get('occurred_at'):
@@ -537,7 +549,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         if closures is None:
             closures = closure_signals_by_note(self.list_signals(0, 2**31-1))
         row = closures.get(event['note_id'])
-        if row:
+        if row and announces(row, event):
             if not row.get('collection') and envelope.get('collection'):
                 self._run('MATCH (s:KognosSignal {index_id: $index_id, id: $id}) SET s.payload = $payload', {'id': row['id'], 'payload': json.dumps(payload)})
             return

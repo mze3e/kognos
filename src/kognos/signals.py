@@ -46,5 +46,12 @@ def closure_signals_by_note(rows):
     for row in rows:
         payload = row.get('payload')
         if row.get('event_type') in ('ended', 'superseded') and isinstance(payload, dict) and payload.get('note_id'):
-            result.setdefault(payload['note_id'], row)
+            result[payload['note_id']] = row  # The latest announcement wins.
     return result
+
+
+def announces(row, event):
+    """Whether a closure signal already tells consumers when this closure takes effect."""
+    from .vault import _instant
+    told = row.get('payload') or {}
+    return all(not told.get(k) or _instant(told[k]) == _instant(event[k]) for k in ('valid_to', 'recorded_until'))

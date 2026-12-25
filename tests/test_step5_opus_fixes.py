@@ -930,13 +930,17 @@ def test_rereview3_fresh_corrupt_ledger_hides_notes(tmp_path):
 
 def test_rereview3_non_superuser_keeps_caller_transaction():
     import os
-    dsn = os.environ.get("KOGNOS_TEST_POSTGRES_DSN")
-    if not dsn:
-        pytest.skip("KOGNOS_TEST_POSTGRES_DSN is not set")
+    reader = os.environ.get("KOGNOS_TEST_POSTGRES_READER_DSN")
+    if not reader:
+        pytest.skip("KOGNOS_TEST_POSTGRES_READER_DSN is not set")
     import psycopg
     from kognos.adapters.postgres import PostgresAgeIndexBackend
-    conn = psycopg.connect("postgresql://kognos_reader@127.0.0.1:5432/kognos")
+    conn = psycopg.connect(reader)
     try:
+        # The point is a role that cannot load AGE; a superuser here would prove nothing.
+        with pytest.raises(psycopg.Error):
+            conn.execute("LOAD 'age'")
+        conn.rollback()
         conn.execute("CREATE TEMP TABLE r3_probe (id int)")
         conn.commit()
         conn.execute("INSERT INTO r3_probe VALUES (1)")
