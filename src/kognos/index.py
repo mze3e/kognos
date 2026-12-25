@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
-from .vault import _instant, load_note, vault_paths, extract_links, read_end_records, current_note_events
+from .vault import _instant, load_note, vault_paths, extract_links, read_end_records, read_unconflicted_end_records, current_note_events
 
 PARSER_VERSION = "7"
 
@@ -425,19 +425,21 @@ class SqliteIndex:
             existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
             ledger_conflict = end_records is None
             if not ledger_conflict:
-                # Read again under the write lock, so a closure recorded meanwhile is not dropped.
-                end_records = read_end_records(root)
+                try:  # Read and check again under the write lock, so no committed closure is dropped or replaced.
+                    end_records = read_unconflicted_end_records(root, self.get_end_record)
+                    # An overlapping sync may have reported a conflict that is gone now.
+                    self.conn.execute("DELETE FROM metadata WHERE key='ledger_error'")
+                except Exception as exc:
+                    end_records, ledger_conflict = [], True
+                    self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('ledger_error',?)", (str(exc),))
+            if not ledger_conflict:
                 ledger_ids = {event["note_id"] for event in end_records}
                 for row in self.conn.execute("SELECT note_id FROM end_records").fetchall():
                     if row[0] not in ledger_ids:
                         self.conn.execute("DELETE FROM end_records WHERE note_id=?", (row[0],))
                 for event in end_records:
                     existing_end = self.get_end_record(event["note_id"])
-                    if existing_end and existing_end != event:
-                        from .vault import read_end_record_history
-                        history = read_end_record_history(root).get(event["note_id"], [])
-                        if existing_end not in history:
-                            raise ValueError("Conflicting end records")
+                    if existing_end and existing_end != event:  # Checked against the history above.
                         self.conn.execute("UPDATE end_records SET valid_to=?, recorded_until=?, event_json=? WHERE note_id=?", (event["valid_to"], event["recorded_until"], json.dumps(event), event["note_id"]))
                     elif not existing_end:
                         self.conn.execute("INSERT INTO end_records VALUES (?,?,?,?)", (event["note_id"], event["valid_to"], event["recorded_until"], json.dumps(event)))

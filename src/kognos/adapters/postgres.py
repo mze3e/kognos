@@ -559,6 +559,9 @@ class PostgresAgeIndexBackend:
             if not ledger_conflict:
                 try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
                     records = read_unconflicted_end_records(root, self.get_end_record)
+                    # An overlapping sync may have reported a conflict that is gone now.
+                    self._ledger_error = None
+                    self._execute("DELETE FROM kognos_meta WHERE graph_name=%s AND key=%s", (self.graph_name, 'ledger_error'))
                 except ValueError as exc:
                     records, ledger_conflict, self._ledger_error = [], True, str(exc)
                     self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name, 'ledger_error', str(exc)))

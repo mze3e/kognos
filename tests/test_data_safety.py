@@ -5,7 +5,7 @@ from pathlib import Path
 
 import pytest
 
-from kognos import FirmBrainService, SqliteIndex
+from kognos import CatalogFilter, FirmBrainService, SqliteIndex
 from kognos.vault import read_end_records, write_end_record
 
 from test_step5_opus_fixes import ALLOW, _caller, _live_index
@@ -884,5 +884,115 @@ def test_a_ledger_rewritten_during_a_sync_does_not_replace_a_closure(tmp_path, m
         with pytest.raises(ValueError):
             index.sync_vault(root)
         assert index.get_end_record("a") == closed
+    finally:
+        index.close()
+
+
+def test_neo4j_search_and_traversal_skip_a_note_it_cannot_read(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    _note(root, "b", "2020-01-01T00:00:00+00:00")
+    (root / "a.md").write_text((root / "a.md").read_text() + "\nshared word related:: [[b]]\n")
+    (root / "b.md").write_text((root / "b.md").read_text() + "\nshared word\n")
+    index = _live_index("neo4j", tmp_path)
+    try:
+        index.sync_vault(root)
+        scope = CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal")
+        assert sorted({h.note_id for h in index.search_text("shared", scope)}) == ["a", "b"]
+        assert [h.note_id for h in index.neighbours("a", filters=scope)] == ["b"]
+        index._run("MATCH (n:KognosNote {index_id: $index_id, note_id: 'b'}) SET n.raw_text = $raw",
+                   {"raw": "---\nunclosed\n"})
+        assert {h.note_id for h in index.search_text("shared", scope)} == {"a"}
+        assert index.neighbours("a", filters=scope) == []
+    finally:
+        index.close()
+
+
+def test_submitting_for_review_does_not_hand_out_the_draft_text(tmp_path):
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        (tmp_path / "vault").mkdir()
+        index.sync_vault(tmp_path / "vault")
+        service = FirmBrainService(index, gate=ALLOW)
+        caller = _caller(collections=["policies", "playbooks"])
+        assert not caller.allow_drafts
+        service.create_playbook_draft(caller, "guide", "Guide", "secret draft", "1", "policies", ["advisory"], "internal")
+        submitted = service.submit_playbook_for_review(caller, "guide", "1")
+        assert sorted(submitted) == ["key", "status", "version"]
+        published = service.publish_playbook(_caller(caller_id="reviewer", collections=["policies", "playbooks"]), "guide", "1")
+        assert published["status"] == "published"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_ledger_conflict_found_under_the_lock_is_reported(tmp_path, monkeypatch, kind):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        closed = FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        original = index._validated_ledger
+
+        def check_then_break(*args, **kwargs):
+            monkeypatch.setattr(index, "_validated_ledger", original)
+            records = original(*args, **kwargs)
+            path, = (root / ".kognos" / "end-records").glob("*.md")
+            path.write_text("not json")
+            return records
+
+        monkeypatch.setattr(index, "_validated_ledger", check_then_break)
+        with pytest.raises(ValueError):
+            index.sync_vault(root)
+        assert index.get_end_record("a") == closed
+        assert index.stats()["status"] != "ok"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_deprecated_playbook_the_parser_rejects_is_not_served(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        service.publish_playbook(reviewer, "guide", "1")
+        service.deprecate_playbook(reviewer, "guide", "1")
+        assert service.get_playbook(reviewer, "guide", include_deprecated=True)["body"]
+        original = index.get_note
+        monkeypatch.setattr(index, "get_note", lambda note_id: {**original(note_id), "raw_text": "---\nunclosed\n"})
+        with pytest.raises(LookupError):
+            service.get_playbook(reviewer, "guide", include_deprecated=True)
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_clean_sync_clears_a_conflict_reported_while_it_waited(tmp_path, monkeypatch, kind):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        original = index._validated_ledger
+        ledger = root / ".kognos" / "end-records"
+        (path,) = ledger.glob("*.md")
+        good = path.read_text()
+
+        def check_then_report(*args, **kwargs):
+            monkeypatch.setattr(index, "_validated_ledger", original)
+            records = original(*args, **kwargs)
+            path.write_text("not json")
+            with pytest.raises(ValueError):
+                original(root)  # Another sync sees a damaged ledger.
+            path.write_text(good)
+            return records
+
+        monkeypatch.setattr(index, "_validated_ledger", check_then_report)
+        index.sync_vault(root)
+        assert index.stats()["status"] == "ok"
     finally:
         index.close()
