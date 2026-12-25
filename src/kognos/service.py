@@ -7,6 +7,9 @@ from __future__ import annotations
 
 import base64
 from bisect import bisect_right
+from contextlib import nullcontext
+import hashlib
+from pathlib import Path
 from functools import lru_cache
 import json
 import math
@@ -718,10 +721,24 @@ class FirmBrainService:
             decision = self._playbook_gate(caller, "deprecate_playbook", item)
             item.update(deprecation_reason=reason, deprecation_decision_id=decision["decision_id"], deprecation_evidence_id=decision["evidence_id"])
         item["status"] = target
-        if target == "deprecated":
-            item.pop("body", None)
-            self._close_published_playbook(caller, item, reason)
-        return self._save_playbook(caller, item)
+        with self._playbook_lock(key, version, target):
+            # The gate ran unlocked, so the workflow may have moved on since it was read.
+            if target in ("published", "deprecated"):
+                current = self._playbooks().get((key, version))
+                if current and current.get("status") != expected:
+                    raise ValueError("Invalid playbook transition")
+            if target == "deprecated":
+                item.pop("body", None)
+                self._close_published_playbook(caller, item, reason)
+            return self._save_playbook(caller, item)
+
+    def _playbook_lock(self, key, version, target):
+        root = self.index.get_vault_root() if target in ("published", "deprecated") else None
+        if not root:
+            return nullcontext()
+        from .vault import file_lock
+        name = hashlib.sha256((key + "\0" + version).encode()).hexdigest()
+        return file_lock(Path(root).resolve() / ".kognos" / "locks" / name)
 
     def _record_closure(self, event, replacement=None):
         for attempts_left in range(11, -1, -1):
@@ -743,11 +760,15 @@ class FirmBrainService:
         if replacement is not None and self.index.get_note(replacement.note_id) is None:
             self.index.index_note(replacement)
 
-    def _index_holds(self, event):
+    def _closure_may_stand(self, event, failure):
+        """Whether the index holds this closure, or could not say that it never will."""
+        # A sync holding the lock may have read the ledger entry and not yet committed it.
+        if isinstance(failure, sqlite3.OperationalError) and "locked" in str(failure):
+            return True
         try:
             return self.index.get_end_record(event["note_id"]) == event
         except Exception:
-            return False
+            return True
 
     def _close_published_playbook(self, caller, item, reason):
         from pathlib import Path
@@ -989,8 +1010,8 @@ class FirmBrainService:
                     publish_file(staged, replacement_path)
                     replacement_created = True
                 self._record_closure(event, replacement)
-            except Exception:
-                if self._index_holds(event):
+            except Exception as exc:
+                if self._closure_may_stand(event, exc):
                     replacement_created = False  # The closure stands; keep its files.
                     raise
                 if replacement_created:

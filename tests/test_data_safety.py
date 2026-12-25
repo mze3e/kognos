@@ -286,6 +286,101 @@ def test_a_failure_after_a_sync_imported_the_closure_keeps_it(tmp_path, monkeypa
         index.close()
 
 
+@pytest.mark.parametrize("fails", [False, True])
+def test_writes_without_hard_links_are_whole_or_absent(tmp_path, monkeypatch, fails):
+    import os
+    from kognos.vault import write_new_file
+
+    def no_links(*_):
+        raise OSError("no hard links")
+
+    monkeypatch.setattr(os, "link", no_links)
+    target = tmp_path / "note.md"
+    if fails:
+        def stopped(*_):
+            assert not target.exists()
+            raise OSError("stopped")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(os, "replace", stopped)
+            with pytest.raises(OSError, match="stopped"):
+                write_new_file(target, "whole")
+        assert list(tmp_path.iterdir()) == []
+    write_new_file(target, "whole")
+    with pytest.raises(FileExistsError):
+        write_new_file(target, "other")
+    assert [p.name for p in tmp_path.iterdir()] == ["note.md"] and target.read_text() == "whole"
+
+
+def test_publishers_of_one_playbook_take_turns(tmp_path, monkeypatch):
+    import threading
+    root, index, service, reviewer = _in_review("sqlite", tmp_path)
+    index.close()
+    paused, resume, results = threading.Event(), threading.Event(), {}
+
+    def publish(name, pause):
+        own = SqliteIndex(tmp_path / "db")
+        try:
+            publisher = FirmBrainService(own, gate=ALLOW)
+            record = own.record_signal
+
+            def slow(*args):
+                if pause:
+                    paused.set()
+                    resume.wait(10)
+                return record(*args)
+
+            own.record_signal = slow
+            results[name] = publisher.publish_playbook(reviewer, "guide", "1")["status"]
+        except ValueError as exc:
+            results[name] = str(exc)
+        finally:
+            own.close()
+
+    first = threading.Thread(target=publish, args=("first", True))
+    second = threading.Thread(target=publish, args=("second", False))
+    first.start()
+    assert paused.wait(10)
+    second.start()
+    second.join(0.5)
+    assert second.is_alive()  # Waiting for the first to record its publication.
+    resume.set()
+    first.join(10)
+    second.join(10)
+    assert results == {"first": "published", "second": "Invalid playbook transition"}
+
+
+@pytest.mark.parametrize("unreadable", [False, True])
+def test_a_closure_of_unknown_outcome_keeps_its_ledger_entry(tmp_path, monkeypatch, unreadable):
+    import sqlite3
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        index.sync_vault(root)
+        read = index.get_end_record
+
+        def fail(*args):
+            if unreadable:
+                def lost(_):
+                    raise RuntimeError("connection lost")
+
+                monkeypatch.setattr(index, "get_end_record", lost)
+                raise RuntimeError("connection lost")
+            raise sqlite3.OperationalError("database is locked")
+
+        monkeypatch.setattr(index, "record_end_record", fail)
+        with pytest.raises((RuntimeError, sqlite3.OperationalError)):
+            FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        assert [e["note_id"] for e in read_end_records(root)] == ["a"]
+        monkeypatch.setattr(index, "get_end_record", read)
+        index.sync_vault(root)
+        assert read("a")
+    finally:
+        index.close()
+
+
 def test_a_draft_does_not_hide_a_playbook_published_in_the_vault(tmp_path):
     root = tmp_path / "vault"
     root.mkdir()
@@ -380,6 +475,12 @@ def test_concurrent_openers_complete_events_once(tmp_path):
             index.conn.commit()
             index.close()
             list(pool.map(lambda _: SqliteIndex(tmp_path / "db").close(), range(4)))
+    index = SqliteIndex(tmp_path / "db")
+    try:
+        events = [(e["note_id"], e["field"], e["timestamp"]) for e in index.list_note_events()]
+        assert len(events) == len(set(events)) == 3
+    finally:
+        index.close()
 
 
 def _sync_first(monkeypatch, index, root):

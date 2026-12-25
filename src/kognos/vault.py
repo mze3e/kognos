@@ -7,6 +7,12 @@ import difflib
 import os
 import re
 import uuid
+from contextlib import contextmanager
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 from dataclasses import fields
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -367,15 +373,36 @@ def publish_file(temporary: Path, path: Path) -> None:
     except FileExistsError:
         raise
     except OSError:  # The filesystem has no hard links.
-        created = False
+        # One writer at a time checks the name is free, then renames a complete file.
+        claim = path.parent / f".{path.name}.claim"
         try:
-            with path.open("xb") as stream:
-                created = True
-                stream.write(temporary.read_bytes())
-        except BaseException:
-            if created:
-                path.unlink(missing_ok=True)
-            raise
+            claim.open("x").close()
+        except FileExistsError as exc:
+            raise OSError(f"Another write of {path.name} is unfinished; remove {claim} if none is running") from exc
+        try:
+            if path.exists():
+                raise FileExistsError(str(path))
+            os.replace(temporary, path)
+        finally:
+            claim.unlink(missing_ok=True)
+
+
+@contextmanager
+def file_lock(path: Path):
+    """Hold ``path`` exclusively across processes; the system frees it if one dies."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a+b") as stream:
+        if fcntl:
+            fcntl.flock(stream, fcntl.LOCK_EX)
+        else:
+            stream.seek(0)
+            msvcrt.locking(stream.fileno(), msvcrt.LK_LOCK, 1)
+        try:
+            yield
+        finally:
+            if not fcntl:
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
 def write_new_file(path: Path, text: str) -> None:
