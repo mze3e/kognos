@@ -918,7 +918,8 @@ def test_submitting_for_review_does_not_hand_out_the_draft_text(tmp_path):
         caller = _caller(collections=["policies", "playbooks"])
         assert not caller.allow_drafts
         service.create_playbook_draft(caller, "guide", "Guide", "secret draft", "1", "policies", ["advisory"], "internal")
-        assert "body" not in service.submit_playbook_for_review(caller, "guide", "1")
+        submitted = service.submit_playbook_for_review(caller, "guide", "1")
+        assert sorted(submitted) == ["key", "status", "version"]
         published = service.publish_playbook(_caller(caller_id="reviewer", collections=["policies", "playbooks"]), "guide", "1")
         assert published["status"] == "published"
     finally:
@@ -948,5 +949,20 @@ def test_a_ledger_conflict_found_under_the_lock_is_reported(tmp_path, monkeypatc
             index.sync_vault(root)
         assert index.get_end_record("a") == closed
         assert index.stats()["status"] != "ok"
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_deprecated_playbook_the_parser_rejects_is_not_served(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        service.publish_playbook(reviewer, "guide", "1")
+        service.deprecate_playbook(reviewer, "guide", "1")
+        assert service.get_playbook(reviewer, "guide", include_deprecated=True)["body"]
+        original = index.get_note
+        monkeypatch.setattr(index, "get_note", lambda note_id: {**original(note_id), "raw_text": "---\nunclosed\n"})
+        with pytest.raises(LookupError):
+            service.get_playbook(reviewer, "guide", include_deprecated=True)
     finally:
         index.close()

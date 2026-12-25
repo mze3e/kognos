@@ -23,7 +23,7 @@ from datetime import datetime, timezone
 from typing import Any
 
 from .index import IndexBackend
-from .vault import _instant
+from .vault import _instant, parse_front_matter
 from .models import CallerContext, CatalogFilter, TruthMapEntry, classification_at_most
 from .writeback import decide, validate_tier, end_times
 
@@ -732,8 +732,8 @@ class FirmBrainService:
                 self._close_published_playbook(caller, item, reason)
             saved = self._save_playbook(caller, item)
         if target == "review" and not caller.allow_drafts:
-            # Unpublished text is only for callers allowed to read drafts.
-            saved = {k: v for k, v in saved.items() if k != "body"}
+            # An unpublished draft's text and title are only for callers allowed to read drafts.
+            saved = {k: saved[k] for k in ("key", "version", "status") if k in saved}
         return saved
 
     def _playbook_lock(self, key, version, target):
@@ -847,6 +847,10 @@ class FirmBrainService:
                 note = self.index.get_note(citation["note_id"])
                 if (not note or note["collection"] not in caller.collections or not set(note["zones"]).intersection(caller.zones)
                         or not classification_at_most(note["classification"], caller.max_classification) or note["approval_status"] != "approved"):
+                    continue
+                try:  # A deprecated version is not in the catalogue, which makes this check for the others.
+                    parse_front_matter(note.get("raw_text") or "")
+                except ValueError:
                     continue
                 item = {**item, "body": self._render(self._sections(note["note_id"], caller)), "content_hash": note["content_hash"],
                         "citation": {**citation, "content_hash": note["content_hash"]}}

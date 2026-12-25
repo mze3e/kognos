@@ -482,6 +482,8 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
         def sync():
             nonlocal records, ledger_conflict
             ledger_conflict = conflicted  # A retried transaction must record its own finding again.
+            if not conflicted:
+                self._ledger_error = None
             self._lock_closures()
             if not ledger_conflict:
                 try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
