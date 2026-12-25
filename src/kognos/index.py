@@ -388,8 +388,6 @@ class SqliteIndex:
             with self.conn:
                 self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('ledger_error', ?)", (str(exc),))
             raise
-        for event in read_end_records(root):
-            self._emit_closure_signal(event)
         return summary["added"]
 
     def _record_file(self, note_id, stat, data):
@@ -416,8 +414,6 @@ class SqliteIndex:
         reembed = bool(self.embedding_provider and ((model_row and model_row[0] != self._embedding_signature()) or (not model_row and not has_vectors)))
         version = self.conn.execute("SELECT value FROM metadata WHERE key='parser_version'").fetchone()
         reparse = not version or version[0] != PARSER_VERSION
-        paths = {p.relative_to(root).with_suffix("").as_posix(): p for p in vault_paths(root)}
-        existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
         summary = {"added": 0, "updated": 0, "removed": 0, "unchanged": 0, "failed": []}
         model_changed = bool(self.embedding_provider and model_row and model_row[0] != self._embedding_signature())
         refresh_failed = False
@@ -425,6 +421,8 @@ class SqliteIndex:
         retry = {r[0][len("retry:"):] for r in self.conn.execute("SELECT key FROM metadata WHERE key LIKE 'retry:%'")}
         with self.conn:
             self.conn.execute("BEGIN IMMEDIATE")
+            paths = {p.relative_to(root).with_suffix("").as_posix(): p for p in vault_paths(root)}
+            existing = {r["note_id"]: dict(r) for r in self.conn.execute("SELECT n.note_id, f.mtime_ns, f.size, f.file_hash FROM notes n LEFT JOIN file_metadata f ON n.note_id=f.note_id")}
             ledger_conflict = end_records is None
             if not ledger_conflict:
                 # Read again under the write lock, so a closure recorded meanwhile is not dropped.

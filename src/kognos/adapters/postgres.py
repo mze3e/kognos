@@ -361,8 +361,8 @@ class PostgresAgeIndexBackend:
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
-        notes = [load_note(path, root) for path in vault_paths(root)]
         self._lock_closures()
+        notes = [load_note(path, root) for path in vault_paths(root)]
         records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
         for table in ('kognos_vectors','kognos_edges','kognos_sections','kognos_notes','kognos_meta','kognos_end_records'):
             self._execute(f'DELETE FROM {table} WHERE graph_name = %s', (self.graph_name,))

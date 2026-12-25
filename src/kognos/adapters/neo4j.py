@@ -304,9 +304,9 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge,
         root = Path(vault_path).resolve()
         if not root.is_dir(): raise ValueError('Vault root must be an existing directory')
         records = self._validated_ledger(root, accept_vault=True)
-        notes = [load_note(path, root) for path in vault_paths(root)]
         def rebuild():
             self._lock_closures()
+            notes = [load_note(path, root) for path in vault_paths(root)]
             records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
             self._run('MATCH (s:KognosSection {index_id: $index_id}) DETACH DELETE s')
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')

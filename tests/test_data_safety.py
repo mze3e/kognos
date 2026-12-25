@@ -717,3 +717,124 @@ def test_notes_stay_indexed_when_the_provider_is_down_during_a_re_embed(tmp_path
         assert vectors() == ["a", "b"] and provider.calls and all("alpha" in text for text in provider.calls)
     finally:
         index.close()
+
+
+def _proposed(tmp_path):
+    from kognos.vault import load_note
+    root = tmp_path / "vault"
+    root.mkdir()
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(root)
+    service = FirmBrainService(index, gate=ALLOW)
+    text = ("---\ncollection: policies\nzones: [advisory]\nclassification: internal\n"
+            "approval_status: approved\nexpires_at: 2099-01-01\n---\nhello\n")
+    note = load_note(root / "new.md", root, data=text.encode())
+
+    def propose():
+        return service.propose(_caller(), "working", {"note_id": "new", "content_hash": note.content_hash,
+                                                      "run_id": "r", "expires_at": "2099-01-01"})["proposalId"]
+
+    return root, index, service, note, propose
+
+
+def _lose_acknowledgement(monkeypatch, index, service, proposal, note):
+    original = index.index_note
+
+    def committed_then_lost(item):
+        original(item)
+        raise ConnectionError("lost")
+
+    with monkeypatch.context() as broken:
+        broken.setattr(index, "index_note", committed_then_lost)
+        with pytest.raises(ConnectionError):
+            service.apply_proposal(_caller(), proposal, note)
+
+
+def test_a_retry_writes_the_vault_file_it_reports(tmp_path, monkeypatch):
+    root, index, service, note, propose = _proposed(tmp_path)
+    try:
+        proposal = propose()
+        _lose_acknowledgement(monkeypatch, index, service, proposal, note)
+        assert not (root / "new.md").exists()
+        service.apply_proposal(_caller(), proposal, note)
+        assert (root / "new.md").read_text() == note.raw_text
+        index.sync_vault(root)
+        assert index.get_note("new")
+    finally:
+        index.close()
+
+
+def test_a_retry_refuses_a_file_changed_since(tmp_path, monkeypatch):
+    root, index, service, note, propose = _proposed(tmp_path)
+    try:
+        proposal = propose()
+        _lose_acknowledgement(monkeypatch, index, service, proposal, note)
+        (root / "new.md").write_text(note.raw_text + "edited\n")
+        with pytest.raises(ValueError, match="cannot be overwritten"):
+            service.apply_proposal(_caller(), proposal, note)
+        assert (root / "new.md").read_text().endswith("edited\n")
+    finally:
+        index.close()
+
+
+def test_only_the_proposal_that_wrote_a_note_can_claim_it(tmp_path):
+    root, index, service, note, propose = _proposed(tmp_path)
+    try:
+        first, second = propose(), propose()
+        audit = service.apply_proposal(_caller(), first, note)
+        rows = [row[0] for row in index.conn.execute("SELECT proposal_id FROM proposals")]
+        for other in rows:
+            if other != first:
+                with pytest.raises((ValueError, PermissionError, LookupError)):
+                    service.apply_proposal(_caller(), other, note)
+        assert audit["proposalId"] == first and second in rows and "writing:" + first in rows
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("operation", ["sync_vault", "rebuild_from_vault"])
+def test_a_replacement_written_while_the_vault_is_read_is_kept(tmp_path, monkeypatch, kind, operation):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        service = FirmBrainService(index, gate=ALLOW)
+        original = index._validated_ledger
+
+        def read_then_supersede(*args, **kwargs):
+            monkeypatch.setattr(index, "_validated_ledger", original)
+            records = original(*args, **kwargs)
+            _note(root, "b", "2020-01-01T00:00:00+00:00")
+            return records
+
+        monkeypatch.setattr(index, "_validated_ledger", read_then_supersede)
+        getattr(index, operation)(root)
+        assert index.get_note("b")
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_retried_early_closure_is_announced_once(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+        service.append_end_record(_caller(collections=["policies", "playbooks"]), root, note_id,
+                                  valid_to="2099-01-01T00:00:00+00:00", recorded_until="2099-01-01T00:00:00+00:00")
+
+        def fail(*args):
+            raise RuntimeError("store down")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(index, "replace_end_record", fail)
+            with pytest.raises(RuntimeError):
+                service.deprecate_playbook(reviewer, "guide", "1")
+        service.deprecate_playbook(reviewer, "guide", "1")
+        index.sync_vault(root)
+        index.sync_vault(root)
+        assert len([s for s in index.list_signals(0, 1000) if s["event_type"] == "ended"]) == 2
+    finally:
+        index.close()
