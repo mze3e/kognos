@@ -13,7 +13,7 @@ from typing import Any
 
 from ..index import PARSER_VERSION, search_terms
 from ..models import CLASSIFICATIONS, CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, parse_front_matter, vault_paths, read_end_records
+from ..vault import _instant, extract_links, load_note, parse_front_matter, vault_paths, read_end_records, read_unconflicted_end_records
 
 
 # All values, including authorization parameters, are supplied separately to Cypher.
@@ -393,14 +393,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
 
     def _validated_ledger(self, root, *, accept_vault=False):
         try:
-            records = read_end_records(root)
-            if not accept_vault:
-                for event in records:
-                    existing = self.get_end_record(event['note_id'])
-                    if existing and existing != event:
-                        from kognos.vault import read_end_record_history
-                        if existing not in read_end_record_history(root).get(event['note_id'], []):
-                            raise ValueError('Conflicting end records')
+            records = read_end_records(root) if accept_vault else read_unconflicted_end_records(root, self.get_end_record)
         except Exception as exc:
             self._ledger_error = str(exc)
             self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
@@ -484,10 +477,14 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             ledger_conflict = True
         start = time.perf_counter()
         def sync():
-            nonlocal records
+            nonlocal records, ledger_conflict
             self._lock_closures()
             if not ledger_conflict:
-                records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
+                try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
+                    records = read_unconflicted_end_records(root, self.get_end_record)
+                except ValueError as exc:
+                    records, ledger_conflict, self._ledger_error = [], True, str(exc)
+                    self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'ledger_error', 'value': str(exc)})
             rows = self._run('MATCH (m:KognosMeta {index_id: $index_id}) RETURN m.key AS key, m.value AS value')
             meta = {r['key']: r['value'] for r in rows}
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')

@@ -937,6 +937,10 @@ def test_rereview3_non_superuser_keeps_caller_transaction():
     from kognos.adapters.postgres import PostgresAgeIndexBackend
     conn = psycopg.connect(reader)
     try:
+        # The point is a role that cannot load AGE; a superuser here would prove nothing.
+        with pytest.raises(psycopg.Error):
+            conn.execute("LOAD 'age'")
+        conn.rollback()
         conn.execute("CREATE TEMP TABLE r3_probe (id int)")
         conn.commit()
         conn.execute("INSERT INTO r3_probe VALUES (1)")

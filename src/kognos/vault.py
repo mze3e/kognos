@@ -470,6 +470,16 @@ def read_end_records(root):
     return result
 
 
+def read_unconflicted_end_records(root, committed):
+    """Read the ledger, rejecting a record that replaces what an index committed outside its history."""
+    records = read_end_records(root)
+    for event in records:
+        existing = committed(event["note_id"])
+        if existing and existing != event and existing not in read_end_record_history(root).get(event["note_id"], []):
+            raise ValueError("Conflicting end records")
+    return records
+
+
 def write_linked_end_record(root, event):
     """Append a second closure that links to an existing record for the same note."""
     import json

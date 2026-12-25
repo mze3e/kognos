@@ -859,3 +859,30 @@ def test_a_retried_first_closure_reaches_the_index(tmp_path, monkeypatch, kind):
         assert len([s for s in index.list_signals(0, 1000) if s["event_type"] == "ended"]) == 1
     finally:
         index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_ledger_rewritten_during_a_sync_does_not_replace_a_closure(tmp_path, monkeypatch, kind):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        closed = FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a")
+        original = index._validated_ledger
+
+        def check_then_rewrite(*args, **kwargs):
+            monkeypatch.setattr(index, "_validated_ledger", original)
+            records = original(*args, **kwargs)
+            path, = (root / ".kognos" / "end-records").glob("*.md")
+            path.write_text(json.dumps({**closed, "valid_to": "2099-01-01T00:00:00+00:00",
+                                        "recorded_until": "2099-01-01T00:00:00+00:00"}))
+            return records
+
+        monkeypatch.setattr(index, "_validated_ledger", check_then_rewrite)
+        with pytest.raises(ValueError):
+            index.sync_vault(root)
+        assert index.get_end_record("a") == closed
+    finally:
+        index.close()

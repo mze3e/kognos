@@ -109,6 +109,9 @@ def test_live_postgres_rollback_and_non_superuser(live_backend):
         pytest.skip('postgres only')
     import os
     from kognos.adapters.postgres import PostgresAgeIndexBackend
+    reader = os.environ.get('KOGNOS_TEST_POSTGRES_READER_DSN')
+    if not reader:
+        pytest.skip('KOGNOS_TEST_POSTGRES_READER_DSN is not set')
     try:
         live_backend.conn.execute('SELECT 1/0')
     except Exception:
@@ -118,9 +121,6 @@ def test_live_postgres_rollback_and_non_superuser(live_backend):
     live_backend.conn.execute('GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO kognos_reader')
     live_backend.conn.execute('GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA public TO kognos_reader')
     live_backend.conn.commit()
-    reader = os.environ.get('KOGNOS_TEST_POSTGRES_READER_DSN')
-    if not reader:
-        pytest.skip('KOGNOS_TEST_POSTGRES_READER_DSN is not set')
     try:
         other = PostgresAgeIndexBackend(dsn=reader, graph_name=live_backend.graph_name)
     except Exception as exc:

@@ -12,7 +12,7 @@ from typing import Any
 
 from ..index import PARSER_VERSION, search_terms
 from ..models import CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records
+from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records, read_unconflicted_end_records
 
 
 def _iso_out(val):
@@ -463,14 +463,7 @@ class PostgresAgeIndexBackend:
 
     def _validated_ledger(self, root, *, accept_vault=False):
         try:
-            records = read_end_records(root)
-            if not accept_vault:
-                for event in records:
-                    existing = self.get_end_record(event['note_id'])
-                    if existing and existing != event:
-                        from kognos.vault import read_end_record_history
-                        if existing not in read_end_record_history(root).get(event['note_id'], []):
-                            raise ValueError('Conflicting end records')
+            records = read_end_records(root) if accept_vault else read_unconflicted_end_records(root, self.get_end_record)
         except Exception as exc:
             self._ledger_error = str(exc)
             try:
@@ -564,7 +557,11 @@ class PostgresAgeIndexBackend:
         try:
             self._lock_closures()  # Before the first row write, so the feed lock never precedes it.
             if not ledger_conflict:
-                records = read_end_records(root)  # Under the lock, so none recorded meanwhile is dropped.
+                try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
+                    records = read_unconflicted_end_records(root, self.get_end_record)
+                except ValueError as exc:
+                    records, ledger_conflict, self._ledger_error = [], True, str(exc)
+                    self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name, 'ledger_error', str(exc)))
             meta = dict(self._execute("SELECT key,value FROM kognos_meta WHERE graph_name = %s", (self.graph_name,)).fetchall())
             if meta.get('vault_root') and meta['vault_root'] != str(root): raise ValueError('Index belongs to a different vault; rebuild it first')
             self.validate_embedding_provider()
