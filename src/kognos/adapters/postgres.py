@@ -250,6 +250,7 @@ class PostgresAgeIndexBackend:
         columns = self._note_columns
         rows = self._execute("SELECT " + ','.join(columns) + " FROM kognos_notes WHERE graph_name = %s ORDER BY note_id", (self.graph_name,)).fetchall()
         now = datetime.now(timezone.utc)
+        history = {key[len('closures:'):]: json.loads(value) for key, value in self._execute("SELECT key,value FROM kognos_meta WHERE graph_name=%s AND key LIKE %s", (self.graph_name, 'closures:%')).fetchall()}
         result = []
         for row in rows:
             d = {k: _iso_out(v) for k, v in zip(columns, row)}
@@ -259,7 +260,8 @@ class PostgresAgeIndexBackend:
             if not classification_at_most(d['classification'], f.max_classification): continue
             statuses = f.approval_statuses if f.approval_statuses is not None else (['approved','draft','in_review'] if f.allow_drafts else ['approved'])
             if d['approval_status'] not in statuses or (f.owner and d['owner'] != f.owner) or (f.ontology_class and d['ontology_class'] != f.ontology_class): continue
-            for closure in self.get_closures(d['note_id']):
+            current = self.get_end_record(d['note_id'])
+            for closure in ([current] if current else []) + history.get(d['note_id'], []):
                 if (_instant(f.as_of_recorded) if f.as_of_recorded else now) < _instant(closure['recorded_until']):
                     continue
                 if not d['valid_to'] or _instant(closure['valid_to']) < _instant(d['valid_to']): d['valid_to'] = closure['valid_to']
@@ -508,7 +510,7 @@ class PostgresAgeIndexBackend:
             self._lock_closures()
             replaced = self.get_closures(event['note_id'])
             if replaced:
-                self._put_closures(event['note_id'], replaced)
+                self._put_closures(event['note_id'], [c for i, c in enumerate(replaced) if c not in replaced[:i]])
             self._execute("UPDATE kognos_end_records SET event_json=%s WHERE graph_name=%s AND note_id=%s", (json.dumps(event), self.graph_name, event['note_id']))
             self._emit_closure_signal(event)
             self._commit()

@@ -12,7 +12,7 @@ kognos doctor --vault ./vault --db ./kognos.sqlite3
 kognos index --vault ./vault --db ./kognos.sqlite3
 ```
 
-Ordinary notes in the playbooks collection cannot be added or superseded through the service. When a note is closed, `recorded_until` may be at most five minutes in the past; `valid_to` may be earlier. A query about a past recorded time uses every closure known by then, including one a later deprecation replaced; after upgrading, sync once to restore them from the vault. Submitting, publishing and deprecating a playbook need a writable vault, for the lock files under `.kognos/locks`.
+Ordinary notes in the playbooks collection cannot be added or superseded through the service. When a note is closed, `recorded_until` may be at most five minutes in the past; `valid_to` may be earlier. A query about a past recorded time uses every closure known by then, including one a later deprecation replaced; after upgrading, run `ensure_schema()` on PostgreSQL or Neo4j, then sync once to restore them from the vault. A read-only PostgreSQL role needs `SELECT` on `kognos_meta`. Submitting, publishing and deprecating a playbook need a writable vault, for the lock files under `.kognos/locks`.
 
 The Firm Brain contract has nine tools: `whoami`, `get_truth_map`, `get_context_pack`, `get_playbook`, `resolve_source`, `get_passage`, `list_signals_since`, `propose`, and `health`. Mount the dispatcher behind Kognita's MCP proxy and supply a trusted caller context. Missing or unauthorized passages and playbooks raise `NotFoundError`; missing entitlements raise `AccessDeniedError`; locked proposals raise `ProposeLockedError`. `propose` never changes vault files; applying an approved proposal with `apply_proposal` writes one.
 

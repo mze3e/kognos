@@ -1188,6 +1188,11 @@ def test_a_past_date_query_keeps_the_end_date_known_then(tmp_path, kind, then):
         planned = datetime.now(timezone.utc).isoformat()
         time.sleep(0.05)
         service.deprecate_playbook(reviewer, "guide", "1")
+        for _ in range(3):
+            index.replace_end_record(index.get_end_record(note_id))
+        if kind != "neo4j":
+            closures = index.get_closures(note_id)
+            assert len(closures) <= 3 and closures[1:] == [c for i, c in enumerate(closures[1:]) if c not in closures[1:1 + i]]
         if then == "upgrade":  # An index written before closure history was kept.
             index.sync_closure_history({})
             if kind != "neo4j":

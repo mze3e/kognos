@@ -214,7 +214,7 @@ class SqliteIndex:
             self.conn.execute("BEGIN IMMEDIATE")
             replaced = self.get_closures(event["note_id"])
             if replaced:
-                self._put_closures(event["note_id"], replaced)
+                self._put_closures(event["note_id"], [c for i, c in enumerate(replaced) if c not in replaced[:i]])
             self.conn.execute("UPDATE end_records SET valid_to=?, recorded_until=?, event_json=? WHERE note_id=?", (event["valid_to"], event["recorded_until"], json.dumps(event), event["note_id"]))
             self._emit_closure_signal(event)
 
