@@ -1299,6 +1299,8 @@ def test_a_supersede_that_never_wrote_its_replacement_can_be_retried(tmp_path, m
 
         result = service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
         assert result["superseding_note_id"] == "a2" and result["retry_decision_id"]
+        if kind == "sqlite":  # The retry's decision is kept with the other proposals.
+            assert any("_kognita_decision" in row for row in index.conn.iterdump() if "proposals" in row)
         assert read_end_records(root) == logged and index.get_end_record("a")
         replacement = load_note(root / "a2.md", root)
         assert datetime.fromisoformat(str(replacement.front_matter.recorded_at).replace("Z", "+00:00")) >= failed_at
@@ -1379,5 +1381,46 @@ def test_a_retry_waits_for_a_first_attempt_that_is_still_writing(tmp_path, monke
         assert outcome == ["written"]
         assert [e["note_id"] for e in read_end_records(root)] == ["a"]
         assert (root / "a2.md").exists() and index.get_end_record("a")
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("attempt", ["first", "retry"])
+def test_a_replacement_written_just_before_the_process_stopped_stays_removed(tmp_path, monkeypatch, kind, attempt):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        import kognos.vault
+        publish = kognos.vault.publish_file
+        service = FirmBrainService(index, gate=ALLOW)
+        payload = {"note_id": "a2", "body": "new"}
+
+        def stop(write):
+            def stopped(temporary, path):
+                if path.name != "a2.md":
+                    return publish(temporary, path)
+                if write:
+                    publish(temporary, path)
+                raise KeyboardInterrupt
+
+            with monkeypatch.context() as broken:
+                broken.setattr(kognos.vault, "publish_file", stopped)
+                with pytest.raises(KeyboardInterrupt):
+                    service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+
+        if attempt == "retry":
+            stop(write=False)
+        stop(write=True)
+        with pytest.raises(ValueError, match="run sync_vault"):
+            service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        (root / "a2.md").unlink()
+        index.sync_vault(root)
+        with pytest.raises(ValueError, match="already closed"):
+            service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        assert not (root / "a2.md").exists()
     finally:
         index.close()

@@ -963,18 +963,26 @@ class FirmBrainService:
 
     @staticmethod
     def _replacement_mark(root, event):
-        """Exists once this closure's replacement was written, so removing the note later does not invite a retry."""
+        """Exists once writing this closure's replacement began, so removing the note later does not invite a retry."""
         return root / ".kognos" / "replacements" / hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
 
-    def _mark_replacement(self, root, event):
+    def _publish_replacement(self, root, event, staged, path):
+        """Mark first, so a written replacement is never unrecorded; unmark if nothing was written."""
+        from .vault import publish_file
         mark = self._replacement_mark(root, event)
         mark.parent.mkdir(parents=True, exist_ok=True)
         mark.touch()
+        try:
+            publish_file(staged, path)
+        except BaseException:
+            if not path.exists():
+                mark.unlink(missing_ok=True)
+            raise
 
     def append_end_record(self, caller, vault_root, note_id, valid_to=None, recorded_until=None, reason="", supersedes_payload=None):
         """Close a note by appending an auditable vault event."""
         from pathlib import Path
-        from .vault import load_note, write_end_record, read_end_record_history, stage_file, publish_file
+        from .vault import load_note, write_end_record, read_end_record_history, stage_file
 
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
@@ -1005,7 +1013,10 @@ class FirmBrainService:
             if history or self.index.get_end_record(note_id):
                 new_id = supersedes_payload.get("note_id") if isinstance(supersedes_payload, dict) else None
                 unfinished = next((e for e in history if new_id and e.get("superseding_note_id") == new_id and e.get("actor") == caller.caller_id), None)
-                if not unfinished or not unfinished.get("replacement_tracked") or self._replacement_mark(root, unfinished).exists() or (root / (new_id + ".md")).exists() or self.index.get_note(new_id):
+                written = bool(unfinished) and (root / (new_id + ".md")).exists()
+                if written and not self.index.get_note(new_id):
+                    raise ValueError("Note is already closed; its replacement is in the vault but not indexed, so run sync_vault")
+                if not unfinished or not unfinished.get("replacement_tracked") or self._replacement_mark(root, unfinished).exists() or written or self.index.get_note(new_id):
                     raise ValueError("Note is already closed")
             closed_at = datetime.now(timezone.utc)  # After the gate, however long it took.
             if unfinished:
@@ -1074,8 +1085,7 @@ class FirmBrainService:
                 if unfinished:
                     # The closure already stands: only the replacement is written, and it stays.
                     self.index.record_proposal(str(uuid.uuid4()), "institutional", {**payload, "content_hash": replacement.content_hash, "_kognita_decision": decision}, caller.caller_id)
-                    publish_file(staged, replacement_path)
-                    self._mark_replacement(root, unfinished)
+                    self._publish_replacement(root, unfinished, staged, replacement_path)
                     if self.index.get_end_record(note_id):
                         self.index.index_note(replacement)
                     else:
@@ -1084,9 +1094,8 @@ class FirmBrainService:
                 ledger_path = write_end_record(root, event)
                 try:
                     if replacement is not None:
-                        publish_file(staged, replacement_path)
+                        self._publish_replacement(root, event, staged, replacement_path)
                         replacement_created = True
-                        self._mark_replacement(root, event)
                     self._record_closure(event, replacement)
                 except Exception as exc:
                     if self._closure_may_stand(event, exc):
