@@ -116,7 +116,7 @@ A cursor holds one entry for each visible scope (collection, zones, classificati
 | Institutional | Knowledge-lead approval before publication. |
 | Verified fact | Source reference and verification before publication. |
 
-The current service records proposals, enforces the lock, checks the evidence each tier requires, asks the gate again when a proposal is applied and then writes the note to the vault. The gate itself is supplied by the integration.
+The current service records proposals, enforces the lock, asks the gate again when a proposal is applied and then writes the note to the vault. Kognos checks only that each tier's fields are present: an unexpired `expires_at` for working memory, a `verifier` other than the submitter for a relationship, `knowledge_lead_approval` for institutional knowledge and a `source_ref` for a verified fact. It does not verify what they say. The gate, supplied by the integration, must enforce the verification itself.
 
 ## Kognita integration points
 
