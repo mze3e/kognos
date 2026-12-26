@@ -961,6 +961,16 @@ class FirmBrainService:
             raise
         return {"proposalId": audit_id, **decision}
 
+    @staticmethod
+    def _replacement_mark(root, event):
+        """Exists once this closure's replacement was written, so removing the note later does not invite a retry."""
+        return root / ".kognos" / "replacements" / hashlib.sha256(json.dumps(event, sort_keys=True).encode()).hexdigest()
+
+    def _mark_replacement(self, root, event):
+        mark = self._replacement_mark(root, event)
+        mark.parent.mkdir(parents=True, exist_ok=True)
+        mark.touch()
+
     def append_end_record(self, caller, vault_root, note_id, valid_to=None, recorded_until=None, reason="", supersedes_payload=None):
         """Close a note by appending an auditable vault event."""
         from pathlib import Path
@@ -986,107 +996,115 @@ class FirmBrainService:
         if any(not classification_at_most(section.classification, caller.max_classification) for section in original.sections):
             raise AccessDeniedError("Note section outside caller scope")
         validate_tier("institutional", {"knowledge_lead_approval": decision.get("knowledge_lead_approval")}, caller.caller_id)
-        history = read_end_record_history(root).get(note_id, [])
-        unfinished = None  # A supersede that logged the closure but never wrote its replacement.
-        if history or self.index.get_end_record(note_id):
-            new_id = supersedes_payload.get("note_id") if isinstance(supersedes_payload, dict) else None
-            unfinished = next((e for e in history if new_id and e.get("superseding_note_id") == new_id and e.get("actor") == caller.caller_id), None)
-            if not unfinished or (root / (new_id + ".md")).exists() or self.index.get_note(new_id):
-                raise ValueError("Note is already closed")
-        closed_at = datetime.now(timezone.utc)  # After the gate, however long it took.
-        if unfinished:
-            for name, given in (("valid_to", valid_to), ("recorded_until", recorded_until)):
-                if given and _instant(str(given)) != _instant(unfinished[name]):
-                    raise ValueError(f"A retry must keep the recorded {name}")
-            valid_to, recorded_until = unfinished["valid_to"], unfinished["recorded_until"]
-            # The replacement was not known before now, so it is not recorded as if it were.
-            recorded_at = max(recorded_until, closed_at.isoformat(), key=_instant)
-        else:
-            valid_to, recorded_until = end_times(note, valid_to, recorded_until, now=closed_at)
-            recorded_at = recorded_until
-        replacement_path = None
-        replacement = None
-        replacement_created = False
-        staged = None
-        event = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until, "reason": reason, "decision_id": decision["decision_id"], "evidence_id": decision["evidence_id"], "knowledge_lead_approval": decision.get("knowledge_lead_approval"), "actor": caller.caller_id, "action_at": closed_at.isoformat(), "occurred_at": closed_at.isoformat(), **{k: note[k] for k in ("collection", "zones", "classification", "approval_status")}}
-        try:
-            if supersedes_payload is not None:
-                if not isinstance(supersedes_payload, dict):
-                    raise ValueError("Superseding payload must be an object")
-                allowed = {"note_id", "body", "title", "ontology_class", "owner", "source_ref", "expires_at", "retention_date"}
-                if set(supersedes_payload) - allowed:
-                    raise ValueError("Unsupported replacement field")
-                if any(not isinstance(k, str) or not re.fullmatch(r"[a-z_]+", k) for k in supersedes_payload):
-                    raise ValueError("Invalid replacement field")
-                new_id = supersedes_payload.get("note_id")
-                if not isinstance(new_id, str) or not new_id or new_id.startswith(".") or any(part in ("", ".", "..") or part.startswith(".") for part in new_id.split("/")):
-                    raise ValueError("Invalid replacement note ID")
-                replacement_path = (root / (new_id + ".md")).resolve()
-                if not replacement_path.is_relative_to(root) or not replacement_path.parent.is_dir() or self.index.get_note(new_id):
-                    raise ValueError("Invalid or existing replacement")
-                fields = {key: getattr(original.front_matter, key) for key in ("title", "ontology_class", "collection", "classification", "owner", "source_ref", "approval_status", "retention_date") if getattr(original.front_matter, key) is not None}
-                fields.update(zones=note["zones"], valid_from=valid_to, recorded_at=recorded_at, supersedes=note_id)
-                if original.front_matter.extra.get("expires_at"):
-                    fields["expires_at"] = original.front_matter.extra["expires_at"]
-                fields.update({k: v for k, v in supersedes_payload.items() if k not in ("note_id", "body", "supersedes", "valid_from", "recorded_at", "valid_to", "recorded_until")})
-                if fields["collection"] not in caller.collections or not set(fields["zones"]).intersection(caller.zones) or not classification_at_most(fields["classification"], caller.max_classification):
-                    raise AccessDeniedError("Replacement outside caller scope")
-                overrides = original.front_matter.sections
-                from .vault import dump_front_matter_value
-                section_yaml = "sections:\n" + "".join(f"  - anchor: {dump_front_matter_value(x.anchor)}\n    classification: {dump_front_matter_value(x.classification)}\n" for x in overrides) if overrides else ""
-                text = "---\n" + "".join(f"{k}: {dump_front_matter_value(v)}\n" for k, v in fields.items()) + section_yaml + "---\n" + str(supersedes_payload.get("body", "")) + "\n"
-                if replacement_path.exists():
-                    raise ValueError("Replacement already exists")
-                replacement = load_note(replacement_path, root, data=text.encode("utf-8"))
-                fm = replacement.front_matter
-                if fm.collection != note["collection"] or set(fm.zones) != set(note["zones"]) or fm.classification != note["classification"] or fm.approval_status != note["approval_status"]:
-                    raise AccessDeniedError("Replacement scope changed")
-                if fm.playbook_key or fm.published_at:
-                    raise AccessDeniedError("Replacement introduced playbook publication")
-                if original.front_matter.extra.get("expires_at") and fm.extra.get("expires_at") != original.front_matter.extra.get("expires_at"):
-                    raise AccessDeniedError("Replacement dropped expiry")
-                if original.front_matter.retention_date and (not fm.retention_date or _instant(fm.retention_date) < _instant(original.front_matter.retention_date)):
-                    raise AccessDeniedError("Replacement dropped retention")
-                if fm.collection == "playbooks" or fm.playbook_key:
-                    raise AccessDeniedError("Replacement cannot publish a playbook")
-                original_classes = {x.anchor: x.classification for x in original.sections}
-                replacement_classes = {x.anchor: x.classification for x in replacement.sections}
-                if any(anchor not in replacement_classes or not classification_at_most(level, replacement_classes[anchor]) for anchor, level in original_classes.items() if level != original.front_matter.classification):
-                    raise AccessDeniedError("Replacement lowers section classification")
-                event["superseding_note_id"] = new_id
-            if replacement is not None:
-                staged = stage_file(replacement_path, text)
+        if not self.index.get_end_record(note_id) and not read_end_record_history(root).get(note_id):
+            end_times(note, valid_to, recorded_until)  # Before locking, so a refused closure leaves no lock file.
+        # One closure of a note at a time, so a retry cannot meet a first attempt that is still writing or undoing.
+        with self._vault_lock(root, "closure\0" + note_id):
+            history = read_end_record_history(root).get(note_id, [])
+            unfinished = None  # A supersede that logged the closure but never wrote its replacement.
+            if history or self.index.get_end_record(note_id):
+                new_id = supersedes_payload.get("note_id") if isinstance(supersedes_payload, dict) else None
+                unfinished = next((e for e in history if new_id and e.get("superseding_note_id") == new_id and e.get("actor") == caller.caller_id), None)
+                if not unfinished or not unfinished.get("replacement_tracked") or self._replacement_mark(root, unfinished).exists() or (root / (new_id + ".md")).exists() or self.index.get_note(new_id):
+                    raise ValueError("Note is already closed")
+            closed_at = datetime.now(timezone.utc)  # After the gate, however long it took.
             if unfinished:
-                # The closure already stands: only the replacement is written, and it stays.
-                publish_file(staged, replacement_path)
-                if self.index.get_end_record(note_id):
-                    self.index.index_note(replacement)
-                else:
-                    self._record_closure(unfinished, replacement)
-                return {**unfinished, "retry_decision_id": decision["decision_id"], "retry_evidence_id": decision["evidence_id"]}
-            ledger_path = write_end_record(root, event)
+                for name, given in (("valid_to", valid_to), ("recorded_until", recorded_until)):
+                    if given and _instant(str(given)) != _instant(unfinished[name]):
+                        raise ValueError(f"A retry must keep the recorded {name}")
+                valid_to, recorded_until = unfinished["valid_to"], unfinished["recorded_until"]
+                # The replacement was not known before now, so it is not recorded as if it were.
+                recorded_at = max(recorded_until, closed_at.isoformat(), key=_instant)
+            else:
+                valid_to, recorded_until = end_times(note, valid_to, recorded_until, now=closed_at)
+                recorded_at = recorded_until
+            replacement_path = None
+            replacement = None
+            replacement_created = False
+            staged = None
+            event = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until, "reason": reason, "decision_id": decision["decision_id"], "evidence_id": decision["evidence_id"], "knowledge_lead_approval": decision.get("knowledge_lead_approval"), "actor": caller.caller_id, "action_at": closed_at.isoformat(), "occurred_at": closed_at.isoformat(), **{k: note[k] for k in ("collection", "zones", "classification", "approval_status")}}
             try:
+                if supersedes_payload is not None:
+                    if not isinstance(supersedes_payload, dict):
+                        raise ValueError("Superseding payload must be an object")
+                    allowed = {"note_id", "body", "title", "ontology_class", "owner", "source_ref", "expires_at", "retention_date"}
+                    if set(supersedes_payload) - allowed:
+                        raise ValueError("Unsupported replacement field")
+                    if any(not isinstance(k, str) or not re.fullmatch(r"[a-z_]+", k) for k in supersedes_payload):
+                        raise ValueError("Invalid replacement field")
+                    new_id = supersedes_payload.get("note_id")
+                    if not isinstance(new_id, str) or not new_id or new_id.startswith(".") or any(part in ("", ".", "..") or part.startswith(".") for part in new_id.split("/")):
+                        raise ValueError("Invalid replacement note ID")
+                    replacement_path = (root / (new_id + ".md")).resolve()
+                    if not replacement_path.is_relative_to(root) or not replacement_path.parent.is_dir() or self.index.get_note(new_id):
+                        raise ValueError("Invalid or existing replacement")
+                    fields = {key: getattr(original.front_matter, key) for key in ("title", "ontology_class", "collection", "classification", "owner", "source_ref", "approval_status", "retention_date") if getattr(original.front_matter, key) is not None}
+                    fields.update(zones=note["zones"], valid_from=valid_to, recorded_at=recorded_at, supersedes=note_id)
+                    if original.front_matter.extra.get("expires_at"):
+                        fields["expires_at"] = original.front_matter.extra["expires_at"]
+                    fields.update({k: v for k, v in supersedes_payload.items() if k not in ("note_id", "body", "supersedes", "valid_from", "recorded_at", "valid_to", "recorded_until")})
+                    if fields["collection"] not in caller.collections or not set(fields["zones"]).intersection(caller.zones) or not classification_at_most(fields["classification"], caller.max_classification):
+                        raise AccessDeniedError("Replacement outside caller scope")
+                    overrides = original.front_matter.sections
+                    from .vault import dump_front_matter_value
+                    section_yaml = "sections:\n" + "".join(f"  - anchor: {dump_front_matter_value(x.anchor)}\n    classification: {dump_front_matter_value(x.classification)}\n" for x in overrides) if overrides else ""
+                    text = "---\n" + "".join(f"{k}: {dump_front_matter_value(v)}\n" for k, v in fields.items()) + section_yaml + "---\n" + str(supersedes_payload.get("body", "")) + "\n"
+                    if replacement_path.exists():
+                        raise ValueError("Replacement already exists")
+                    replacement = load_note(replacement_path, root, data=text.encode("utf-8"))
+                    fm = replacement.front_matter
+                    if fm.collection != note["collection"] or set(fm.zones) != set(note["zones"]) or fm.classification != note["classification"] or fm.approval_status != note["approval_status"]:
+                        raise AccessDeniedError("Replacement scope changed")
+                    if fm.playbook_key or fm.published_at:
+                        raise AccessDeniedError("Replacement introduced playbook publication")
+                    if original.front_matter.extra.get("expires_at") and fm.extra.get("expires_at") != original.front_matter.extra.get("expires_at"):
+                        raise AccessDeniedError("Replacement dropped expiry")
+                    if original.front_matter.retention_date and (not fm.retention_date or _instant(fm.retention_date) < _instant(original.front_matter.retention_date)):
+                        raise AccessDeniedError("Replacement dropped retention")
+                    if fm.collection == "playbooks" or fm.playbook_key:
+                        raise AccessDeniedError("Replacement cannot publish a playbook")
+                    original_classes = {x.anchor: x.classification for x in original.sections}
+                    replacement_classes = {x.anchor: x.classification for x in replacement.sections}
+                    if any(anchor not in replacement_classes or not classification_at_most(level, replacement_classes[anchor]) for anchor, level in original_classes.items() if level != original.front_matter.classification):
+                        raise AccessDeniedError("Replacement lowers section classification")
+                    event["superseding_note_id"] = new_id
+                    event["replacement_tracked"] = True  # A mark says when its replacement was written.
                 if replacement is not None:
+                    staged = stage_file(replacement_path, text)
+                if unfinished:
+                    # The closure already stands: only the replacement is written, and it stays.
+                    self.index.record_proposal(str(uuid.uuid4()), "institutional", {**payload, "content_hash": replacement.content_hash, "_kognita_decision": decision}, caller.caller_id)
                     publish_file(staged, replacement_path)
-                    replacement_created = True
-                self._record_closure(event, replacement)
-            except Exception as exc:
-                if self._closure_may_stand(event, exc):
-                    replacement_created = False  # The closure stands; keep its files.
+                    self._mark_replacement(root, unfinished)
+                    if self.index.get_end_record(note_id):
+                        self.index.index_note(replacement)
+                    else:
+                        self._record_closure(unfinished, replacement)
+                    return {**unfinished, "retry_decision_id": decision["decision_id"], "retry_evidence_id": decision["evidence_id"]}
+                ledger_path = write_end_record(root, event)
+                try:
+                    if replacement is not None:
+                        publish_file(staged, replacement_path)
+                        replacement_created = True
+                        self._mark_replacement(root, event)
+                    self._record_closure(event, replacement)
+                except Exception as exc:
+                    if self._closure_may_stand(event, exc):
+                        replacement_created = False  # The closure stands; keep its files.
+                        raise
+                    if replacement_created:
+                        replacement_path.unlink(missing_ok=True)
+                        replacement_created = False
+                    ledger_path.unlink()
                     raise
+            except Exception:
                 if replacement_created:
-                    replacement_path.unlink(missing_ok=True)
-                    replacement_created = False
-                ledger_path.unlink()
+                    replacement_path.unlink()
                 raise
-        except Exception:
-            if replacement_created:
-                replacement_path.unlink()
-            raise
-        finally:
-            if staged is not None:
-                staged.unlink(missing_ok=True)
-        return event
+            finally:
+                if staged is not None:
+                    staged.unlink(missing_ok=True)
+            return event
 
     def apply_proposal(self, caller, proposal_id, note):
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
