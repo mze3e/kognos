@@ -1256,3 +1256,171 @@ def test_a_replacement_during_a_past_date_read_cannot_hide_the_closure_it_replac
     finally:
         other.close()
         index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("failure", ["synced", "stopped"])
+def test_a_supersede_that_never_wrote_its_replacement_can_be_retried(tmp_path, monkeypatch, kind, failure):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        import kognos.vault
+        publish = kognos.vault.publish_file
+        service = FirmBrainService(index, gate=ALLOW)
+        payload = {"note_id": "a2", "body": "new"}
+
+        def fails(temporary, path):
+            if path.name != "a2.md":
+                return publish(temporary, path)
+            if failure == "stopped":
+                raise KeyboardInterrupt  # The process dies: nothing is rolled back.
+            index.sync_vault(root)
+            raise OSError("disk full")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(kognos.vault, "publish_file", fails)
+            with pytest.raises(KeyboardInterrupt if failure == "stopped" else OSError):
+                service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        logged = read_end_records(root)
+        failed_at = datetime.now(timezone.utc)
+
+        other = _caller(caller_id="someone-else")
+        for caller, kwargs in ((other, {"supersedes_payload": payload}),
+                               (_caller(), {"supersedes_payload": {"note_id": "a3", "body": "new"}}),
+                               (_caller(), {})):
+            with pytest.raises(ValueError, match="already closed"):
+                service.append_end_record(caller, root, "a", **kwargs)
+        with pytest.raises(ValueError, match="keep the recorded valid_to"):
+            service.append_end_record(_caller(), root, "a", valid_to="2099-01-01T00:00:00+00:00", supersedes_payload=payload)
+        assert not (root / "a2.md").exists()
+
+        result = service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        assert result["superseding_note_id"] == "a2" and result["retry_decision_id"]
+        if kind == "sqlite":  # The retry's decision is kept with the other proposals.
+            assert any("_kognita_decision" in row for row in index.conn.iterdump() if "proposals" in row)
+        assert read_end_records(root) == logged and index.get_end_record("a")
+        replacement = load_note(root / "a2.md", root)
+        assert datetime.fromisoformat(str(replacement.front_matter.recorded_at).replace("Z", "+00:00")) >= failed_at
+        assert index.get_note("a2")
+        with pytest.raises(ValueError, match="already closed"):
+            service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("then", ["removed", "renamed"])
+def test_a_written_replacement_that_was_later_taken_away_stays_away(tmp_path, kind, then):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        service = FirmBrainService(index, gate=ALLOW)
+        payload = {"note_id": "a2", "body": "new"}
+        service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        if then == "removed":
+            (root / "a2.md").unlink()
+        else:
+            (root / "a2.md").rename(root / "moved.md")
+        index.sync_vault(root)
+        with pytest.raises(ValueError, match="already closed"):
+            service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        assert not (root / "a2.md").exists()
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_a_retry_waits_for_a_first_attempt_that_is_still_writing(tmp_path, monkeypatch, kind):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        import kognos.vault
+        publish = kognos.vault.publish_file
+        payload = {"note_id": "a2", "body": "new"}
+        first_thread, retries, outcome = threading.current_thread(), [], []
+
+        def retry():
+            if kind == "sqlite":
+                other = _live_index(kind, tmp_path)  # The same database file.
+            elif kind == "postgres":
+                other = type(index)(dsn=os.environ["KOGNOS_TEST_POSTGRES_DSN"], graph_name=index.graph_name)
+            else:
+                auth = (os.environ.get("KOGNOS_TEST_NEO4J_USER", "neo4j"), os.environ.get("KOGNOS_TEST_NEO4J_PASSWORD", ""))
+                other = type(index)(uri=os.environ["KOGNOS_TEST_NEO4J_URI"], auth=auth, index_id=index.index_id)
+            try:
+                FirmBrainService(other, gate=ALLOW).append_end_record(_caller(), root, "a", supersedes_payload=payload)
+                outcome.append("written")
+            except ValueError as exc:
+                outcome.append(str(exc))
+            finally:
+                other.close()
+
+        def fails_while_a_retry_arrives(temporary, path):
+            if path.name != "a2.md" or threading.current_thread() is not first_thread:
+                return publish(temporary, path)
+            retries.append(threading.Thread(target=retry))
+            retries[0].start()
+            retries[0].join(1)
+            assert retries[0].is_alive(), outcome  # It waits for this attempt to finish.
+            raise OSError("disk full")
+
+        monkeypatch.setattr(kognos.vault, "publish_file", fails_while_a_retry_arrives)
+        with pytest.raises(OSError):
+            FirmBrainService(index, gate=ALLOW).append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        retries[0].join(60)
+        # The first attempt undid its closure, so the retry is a fresh supersede that keeps its own.
+        assert outcome == ["written"]
+        assert [e["note_id"] for e in read_end_records(root)] == ["a"]
+        assert (root / "a2.md").exists() and index.get_end_record("a")
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("attempt", ["first", "retry"])
+def test_a_replacement_written_just_before_the_process_stopped_stays_removed(tmp_path, monkeypatch, kind, attempt):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        import kognos.vault
+        publish = kognos.vault.publish_file
+        service = FirmBrainService(index, gate=ALLOW)
+        payload = {"note_id": "a2", "body": "new"}
+
+        def stop(write):
+            def stopped(temporary, path):
+                if path.name != "a2.md":
+                    return publish(temporary, path)
+                if write:
+                    publish(temporary, path)
+                raise KeyboardInterrupt
+
+            with monkeypatch.context() as broken:
+                broken.setattr(kognos.vault, "publish_file", stopped)
+                with pytest.raises(KeyboardInterrupt):
+                    service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+
+        if attempt == "retry":
+            stop(write=False)
+        stop(write=True)
+        with pytest.raises(ValueError, match="run sync_vault"):
+            service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        (root / "a2.md").unlink()
+        index.sync_vault(root)
+        with pytest.raises(ValueError, match="already closed"):
+            service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        assert not (root / "a2.md").exists()
+    finally:
+        index.close()
