@@ -14,7 +14,7 @@ from typing import Any, Protocol
 
 from .embeddings import EmbeddingProvider, HashEmbeddingProvider
 from .models import CatalogFilter, NeighbourHit, SearchHit, VaultNote, classification_at_most
-from .vault import _instant, load_note, vault_paths, extract_links, read_end_records, read_unconflicted_end_records, current_note_events
+from .vault import _instant, load_note, vault_paths, extract_links, read_end_records, read_unconflicted_end_records, read_replaced_closures, current_note_events
 
 PARSER_VERSION = "7"
 
@@ -195,8 +195,26 @@ class SqliteIndex:
                     self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))
             self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if replacement else "ended", json.dumps({"_kognos_signal": {k: event[k] for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}, "data": event})))
 
+    def get_closures(self, note_id):
+        """The current closure and any it replaced; each still limits reads recorded after it."""
+        current = self.get_end_record(note_id)
+        row = self.conn.execute("SELECT value FROM metadata WHERE key=?", ("closures:" + note_id,)).fetchone()
+        return ([current] if current else []) + (json.loads(row[0]) if row else [])
+
+    def _put_closures(self, note_id, events):
+        self.conn.execute("INSERT OR REPLACE INTO metadata VALUES (?,?)", ("closures:" + note_id, json.dumps(events)))
+
+    def sync_closure_history(self, history):
+        self.conn.execute("DELETE FROM metadata WHERE key LIKE 'closures:%'")
+        for note_id, events in history.items():
+            self._put_closures(note_id, events)
+
     def replace_end_record(self, event):
         with self.conn:
+            self.conn.execute("BEGIN IMMEDIATE")
+            replaced = self.get_closures(event["note_id"])
+            if replaced:
+                self._put_closures(event["note_id"], replaced)
             self.conn.execute("UPDATE end_records SET valid_to=?, recorded_until=?, event_json=? WHERE note_id=?", (event["valid_to"], event["recorded_until"], json.dumps(event), event["note_id"]))
             self._emit_closure_signal(event)
 
@@ -379,7 +397,7 @@ class SqliteIndex:
         with self.conn:
             for table in ("notes", "note_zones", "sections", "notes_fts", "fts_rows", "edges", "vectors", "file_metadata", "end_records"):
                 self.conn.execute(f"DELETE FROM {table}")
-            self.conn.execute("DELETE FROM metadata WHERE key IN ('last_sync_summary', 'embedding_model', 'hash_dimensions', 'parser_version', 'vault_root') OR key LIKE 'retry:%'")
+            self.conn.execute("DELETE FROM metadata WHERE key IN ('last_sync_summary', 'embedding_model', 'hash_dimensions', 'parser_version', 'vault_root') OR key LIKE 'retry:%' OR key LIKE 'closures:%'")
         try:
             summary = self.sync_vault(root)
             if summary["failed"]:
@@ -427,12 +445,14 @@ class SqliteIndex:
             if not ledger_conflict:
                 try:  # Read and check again under the write lock, so no committed closure is dropped or replaced.
                     end_records = read_unconflicted_end_records(root, self.get_end_record)
+                    replaced = read_replaced_closures(root)
                     # An overlapping sync may have reported a conflict that is gone now.
                     self.conn.execute("DELETE FROM metadata WHERE key='ledger_error'")
                 except Exception as exc:
                     end_records, ledger_conflict = [], True
                     self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('ledger_error',?)", (str(exc),))
             if not ledger_conflict:
+                self.sync_closure_history(replaced)
                 ledger_ids = {event["note_id"] for event in end_records}
                 for row in self.conn.execute("SELECT note_id FROM end_records").fetchall():
                     if row[0] not in ledger_ids:
@@ -559,9 +579,10 @@ class SqliteIndex:
             except (ValueError, TypeError):
                 continue
             active = True
-            closure = self.get_end_record(d["note_id"])
             recorded_point = _instant(f.as_of_recorded) if f.as_of_recorded else now
-            if closure and recorded_point >= _instant(closure["recorded_until"]):
+            for closure in self.get_closures(d["note_id"]):
+                if recorded_point < _instant(closure["recorded_until"]):
+                    continue
                 if not d["valid_to"] or _instant(closure["valid_to"]) < _instant(d["valid_to"]):
                     d["valid_to"] = closure["valid_to"]
                 # Preserve earlier valid-time history after the closure is recorded.

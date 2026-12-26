@@ -322,12 +322,11 @@ def is_active_at(note_or_fm: VaultNote | NoteFrontMatter, as_of_valid: str | Non
         root = note_or_fm.source_path
         for _ in note_or_fm.path.parts:
             root = root.parent
-        for event in read_end_records(root):
-            if event["note_id"] == note_or_fm.note_id:
-                valid = _instant(as_of_valid) if as_of_valid else now
-                recorded = _instant(as_of_recorded) if as_of_recorded else now
-                if recorded >= _instant(event["recorded_until"]) and valid >= _instant(event["valid_to"]):
-                    return False
+        for event in read_end_record_history(root).get(note_or_fm.note_id, []):
+            valid = _instant(as_of_valid) if as_of_valid else now
+            recorded = _instant(as_of_recorded) if as_of_recorded else now
+            if recorded >= _instant(event["recorded_until"]) and valid >= _instant(event["valid_to"]):
+                return False
     expiry = fm.extra.get("expires_at")
     if expiry and _instant(expiry) <= now:
         return False
@@ -456,6 +455,11 @@ def read_end_record_history(root):
         if len(stamps) != len(events) or len(linked) != len(events) - 1 or any(event["prior_recorded_until"] not in stamps for event in linked):
             raise ValueError(f"Duplicate closure ledger entry: {note_id}")
     return history
+
+
+def read_replaced_closures(root):
+    """All records of each note closed more than once, so past-date reads can use what was known then."""
+    return {note_id: events for note_id, events in read_end_record_history(root).items() if len(events) > 1}
 
 
 def read_end_records(root):

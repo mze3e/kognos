@@ -12,7 +12,7 @@ from typing import Any
 
 from ..index import PARSER_VERSION, search_terms
 from ..models import CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records, read_unconflicted_end_records
+from ..vault import _instant, extract_links, load_note, vault_paths, read_end_records, read_unconflicted_end_records, read_replaced_closures
 
 
 def _iso_out(val):
@@ -259,8 +259,9 @@ class PostgresAgeIndexBackend:
             if not classification_at_most(d['classification'], f.max_classification): continue
             statuses = f.approval_statuses if f.approval_statuses is not None else (['approved','draft','in_review'] if f.allow_drafts else ['approved'])
             if d['approval_status'] not in statuses or (f.owner and d['owner'] != f.owner) or (f.ontology_class and d['ontology_class'] != f.ontology_class): continue
-            closure = self.get_end_record(d['note_id'])
-            if closure and (_instant(f.as_of_recorded) if f.as_of_recorded else now) >= _instant(closure['recorded_until']):
+            for closure in self.get_closures(d['note_id']):
+                if (_instant(f.as_of_recorded) if f.as_of_recorded else now) < _instant(closure['recorded_until']):
+                    continue
                 if not d['valid_to'] or _instant(closure['valid_to']) < _instant(d['valid_to']): d['valid_to'] = closure['valid_to']
             from ..vault import parse_front_matter
             try:
@@ -371,6 +372,7 @@ class PostgresAgeIndexBackend:
             self._execute(f'DELETE FROM {table} WHERE graph_name = %s', (self.graph_name,))
         self._cypher('MATCH (n:Note) DETACH DELETE n RETURN count(*)')
         self.sync_end_records(records)
+        self.sync_closure_history(read_replaced_closures(root))
         self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s)", (self.graph_name, 'vault_root', str(root)))
         # Finish the other row writes before the feed lock, in the same order as sync_vault,
         # so a closing note on another connection cannot deadlock against this rebuild.
@@ -504,6 +506,9 @@ class PostgresAgeIndexBackend:
     def replace_end_record(self, event):
         try:
             self._lock_closures()
+            replaced = self.get_closures(event['note_id'])
+            if replaced:
+                self._put_closures(event['note_id'], replaced)
             self._execute("UPDATE kognos_end_records SET event_json=%s WHERE graph_name=%s AND note_id=%s", (json.dumps(event), self.graph_name, event['note_id']))
             self._emit_closure_signal(event)
             self._commit()
@@ -514,6 +519,19 @@ class PostgresAgeIndexBackend:
     def get_end_record(self, note_id):
         row = self._execute("SELECT event_json FROM kognos_end_records WHERE graph_name=%s AND note_id=%s", (self.graph_name, note_id)).fetchone()
         return json.loads(row[0]) if row else None
+
+    def get_closures(self, note_id):
+        current = self.get_end_record(note_id)
+        row = self._execute("SELECT value FROM kognos_meta WHERE graph_name=%s AND key=%s", (self.graph_name, 'closures:' + note_id)).fetchone()
+        return ([current] if current else []) + (json.loads(row[0]) if row else [])
+
+    def _put_closures(self, note_id, events):
+        self._execute("INSERT INTO kognos_meta (graph_name,key,value) VALUES (%s,%s,%s) ON CONFLICT (graph_name,key) DO UPDATE SET value=EXCLUDED.value", (self.graph_name, 'closures:' + note_id, json.dumps(events)))
+
+    def sync_closure_history(self, history):
+        self._execute("DELETE FROM kognos_meta WHERE graph_name=%s AND key LIKE %s", (self.graph_name, 'closures:%'))
+        for note_id, events in history.items():
+            self._put_closures(note_id, events)
 
     def sync_end_records(self, records):
         self._execute("DELETE FROM kognos_end_records WHERE graph_name=%s", (self.graph_name,))
@@ -562,6 +580,7 @@ class PostgresAgeIndexBackend:
             if not ledger_conflict:
                 try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
                     records = read_unconflicted_end_records(root, self.get_end_record)
+                    replaced = read_replaced_closures(root)
                     # An overlapping sync may have reported a conflict that is gone now.
                     self._ledger_error = None
                     self._execute("DELETE FROM kognos_meta WHERE graph_name=%s AND key=%s", (self.graph_name, 'ledger_error'))
@@ -574,6 +593,7 @@ class PostgresAgeIndexBackend:
             if not ledger_conflict:
                 known = {row[0] for row in self._execute("SELECT note_id FROM kognos_end_records WHERE graph_name=%s", (self.graph_name,)).fetchall()}
                 self.sync_end_records(records)
+                self.sync_closure_history(replaced)
             existing = {r[0]: r[1] for r in self._execute("SELECT note_id,content_hash FROM kognos_notes WHERE graph_name = %s", (self.graph_name,)).fetchall()}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
             summary = dict(added=0, updated=0, removed=0, unchanged=0, failed=[])

@@ -3,6 +3,8 @@ import base64
 import json
 import os
 import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -10,7 +12,7 @@ import pytest
 from kognos import CatalogFilter, FirmBrainService, SqliteIndex
 from kognos import vault
 from kognos.service import NotFoundError
-from kognos.vault import load_note, read_end_records, write_end_record
+from kognos.vault import is_active_at, load_note, read_end_records, write_end_record
 
 from test_step5_opus_fixes import ALLOW, _caller, _live_index
 
@@ -1167,3 +1169,55 @@ def test_applying_an_unknown_proposal_leaves_no_lock_file(tmp_path):
         FirmBrainService(index, gate=ALLOW).apply_proposal(_caller(), "nope", load_note(root / "a.md", root))
     assert not list(root.glob(".kognos/locks/*"))
     index.close()
+
+
+END_OF_2099 = "2099-01-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("then", ["deprecate", "sync", "rebuild", "upgrade"])
+def test_a_past_date_query_keeps_the_end_date_known_then(tmp_path, kind, then):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+        caller = _caller(collections=["policies", "playbooks"])
+        before = datetime.now(timezone.utc).isoformat()
+        time.sleep(0.05)
+        service.append_end_record(caller, root, note_id, valid_to=END_OF_2099)
+        time.sleep(0.05)
+        planned = datetime.now(timezone.utc).isoformat()
+        time.sleep(0.05)
+        service.deprecate_playbook(reviewer, "guide", "1")
+        if then == "upgrade":  # An index written before closure history was kept.
+            index.sync_closure_history({})
+            if kind != "neo4j":
+                index._commit() if kind == "postgres" else index.conn.commit()
+        if then in ("sync", "upgrade"):
+            index.sync_vault(root)
+        if then == "rebuild":
+            index.rebuild_from_vault(root)
+
+        def shown(known, true_on):
+            filters = CatalogFilter(as_of_recorded=known, as_of_valid=true_on, approval_statuses=["approved"])
+            return any(row["note_id"] == note_id for row in index.filter_catalog(filters))
+
+        assert not shown(planned, "2100-01-01T00:00:00+00:00")  # Already known to end in 2099.
+        assert shown(planned, "2098-01-01T00:00:00+00:00")  # The early deprecation was not yet known.
+        assert shown(before, "2100-01-01T00:00:00+00:00")  # Nor was any end date before that.
+        assert not shown(None, None)
+    finally:
+        index.close()
+
+
+def test_a_vault_note_checked_at_a_past_date_keeps_the_end_date_known_then(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    planned = {"note_id": "a", "valid_to": END_OF_2099, "recorded_until": "2021-01-01T00:00:00+00:00"}
+    write_end_record(root, planned)
+    vault.write_linked_end_record(root, {"note_id": "a", "valid_to": "2024-01-01T00:00:00+00:00",
+                                         "recorded_until": "2024-01-01T00:00:00+00:00",
+                                         "prior_recorded_until": planned["recorded_until"]})
+    note = load_note(root / "a.md", root)
+    assert not is_active_at(note, "2100-01-01T00:00:00+00:00", "2022-01-01T00:00:00+00:00")
+    assert is_active_at(note, "2098-01-01T00:00:00+00:00", "2022-01-01T00:00:00+00:00")
