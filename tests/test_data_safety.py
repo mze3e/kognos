@@ -3,6 +3,8 @@ import base64
 import json
 import os
 import threading
+import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import pytest
@@ -10,7 +12,7 @@ import pytest
 from kognos import CatalogFilter, FirmBrainService, SqliteIndex
 from kognos import vault
 from kognos.service import NotFoundError
-from kognos.vault import load_note, read_end_records, write_end_record
+from kognos.vault import is_active_at, load_note, read_end_records, write_end_record
 
 from test_step5_opus_fixes import ALLOW, _caller, _live_index
 
@@ -1167,3 +1169,90 @@ def test_applying_an_unknown_proposal_leaves_no_lock_file(tmp_path):
         FirmBrainService(index, gate=ALLOW).apply_proposal(_caller(), "nope", load_note(root / "a.md", root))
     assert not list(root.glob(".kognos/locks/*"))
     index.close()
+
+
+END_OF_2099 = "2099-01-01T00:00:00+00:00"
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("then", ["deprecate", "sync", "rebuild", "upgrade"])
+def test_a_past_date_query_keeps_the_end_date_known_then(tmp_path, kind, then):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+        caller = _caller(collections=["policies", "playbooks"])
+        before = datetime.now(timezone.utc).isoformat()
+        time.sleep(0.05)
+        service.append_end_record(caller, root, note_id, valid_to=END_OF_2099)
+        time.sleep(0.05)
+        planned = datetime.now(timezone.utc).isoformat()
+        time.sleep(0.05)
+        service.deprecate_playbook(reviewer, "guide", "1")
+        for _ in range(3):
+            index.replace_end_record(index.get_end_record(note_id))
+        if kind != "neo4j":
+            closures = index.get_closures(note_id)
+            assert len(closures) <= 3 and closures[1:] == [c for i, c in enumerate(closures[1:]) if c not in closures[1:1 + i]]
+        if then == "upgrade":  # An index written before closure history was kept.
+            index.sync_closure_history({})
+            if kind != "neo4j":
+                index._commit() if kind == "postgres" else index.conn.commit()
+        if then in ("sync", "upgrade"):
+            index.sync_vault(root)
+        if then == "rebuild":
+            index.rebuild_from_vault(root)
+
+        def shown(known, true_on):
+            filters = CatalogFilter(as_of_recorded=known, as_of_valid=true_on, approval_statuses=["approved"])
+            return any(row["note_id"] == note_id for row in index.filter_catalog(filters))
+
+        assert not shown(planned, "2100-01-01T00:00:00+00:00")  # Already known to end in 2099.
+        assert shown(planned, "2098-01-01T00:00:00+00:00")  # The early deprecation was not yet known.
+        assert shown(before, "2100-01-01T00:00:00+00:00")  # Nor was any end date before that.
+        assert not shown(None, None)
+    finally:
+        index.close()
+
+
+def test_a_vault_note_checked_at_a_past_date_keeps_the_end_date_known_then(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    planned = {"note_id": "a", "valid_to": END_OF_2099, "recorded_until": "2021-01-01T00:00:00+00:00"}
+    write_end_record(root, planned)
+    vault.write_linked_end_record(root, {"note_id": "a", "valid_to": "2024-01-01T00:00:00+00:00",
+                                         "recorded_until": "2024-01-01T00:00:00+00:00",
+                                         "prior_recorded_until": planned["recorded_until"]})
+    note = load_note(root / "a.md", root)
+    assert not is_active_at(note, "2100-01-01T00:00:00+00:00", "2022-01-01T00:00:00+00:00")
+    assert is_active_at(note, "2098-01-01T00:00:00+00:00", "2022-01-01T00:00:00+00:00")
+
+
+@pytest.mark.skipif("postgres" not in BACKENDS, reason="needs PostgreSQL")
+def test_a_replacement_during_a_past_date_read_cannot_hide_the_closure_it_replaced(tmp_path, monkeypatch):
+    root, index, service, reviewer = _in_review("postgres", tmp_path)
+    other = type(index)(os.environ["KOGNOS_TEST_POSTGRES_DSN"], graph_name=index.graph_name)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+        service.append_end_record(_caller(collections=["policies", "playbooks"]), root, note_id, valid_to=END_OF_2099)
+        time.sleep(0.05)
+        planned = datetime.now(timezone.utc).isoformat()
+        time.sleep(0.05)
+        now = datetime.now(timezone.utc).isoformat()
+        replacement = {**index.get_end_record(note_id), "valid_to": now, "recorded_until": now}
+        original, replaced = index._execute, []
+
+        def replace_between_reads(sql, params=()):
+            result = original(sql, params)
+            if "kognos_end_records" in sql and not replaced or "key LIKE" in sql and not replaced:
+                replaced.append(True)
+                other.replace_end_record(replacement)
+            return result
+
+        monkeypatch.setattr(index, "_execute", replace_between_reads)
+        filters = CatalogFilter(as_of_recorded=planned, as_of_valid="2100-01-01T00:00:00+00:00", approval_statuses=["approved"])
+        assert not any(row["note_id"] == note_id for row in index.filter_catalog(filters))
+        assert replaced
+    finally:
+        other.close()
+        index.close()

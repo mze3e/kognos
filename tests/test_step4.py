@@ -259,6 +259,7 @@ class FakeNeo4jDriver:
         self.meta = {}
         self.proposals = []
         self.end_records = {}
+        self.end_history = []
         self.note_events = []
 
     def session(self, database=None):
@@ -269,11 +270,11 @@ class FakeNeo4jDriver:
     def close(self): self.closed = True
     def begin_transaction(self):
         import copy
-        self._snapshot = copy.deepcopy((self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals, self.end_records))
+        self._snapshot = copy.deepcopy((self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals, self.end_records, self.end_history))
         return self
     def commit(self): self._snapshot = None
     def rollback(self):
-        self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals, self.end_records = self._snapshot
+        self.notes, self.sections, self.edges, self.meta, self.signals, self.proposals, self.end_records, self.end_history = self._snapshot
         self._snapshot = None
 
     def run(self, cypher, params):
@@ -286,7 +287,11 @@ class FakeNeo4jDriver:
         def key(note_id): return note_id if namespace == 'kognos_default' else (namespace, note_id)
         def owns(n): return n.get('index_id', 'kognos_default') == namespace
         def clean(props): return {k: v for k, v in props.items() if v is not None}
-        if cypher.startswith(('CREATE CONSTRAINT', 'DROP CONSTRAINT')): return []
+        if cypher.startswith(('CREATE CONSTRAINT', 'DROP CONSTRAINT', 'CREATE INDEX')): return []
+        if cypher.startswith('MATCH (h:KognosEndHistory'):
+            self.end_history = [h for h in self.end_history if h['index_id'] != namespace]; return []
+        if cypher.startswith('CREATE (h:KognosEndHistory'):
+            self.end_history.append(params.copy()); return []
         if cypher.startswith('MATCH (e:KognosNoteEvent'):
             return [dict(seq=e['seq'], note_id=e['note_id'], field=e['field'], timestamp=e['timestamp'], scope=e.get('scope')) for e in self.note_events if e['index_id'] == namespace and e['seq'] > params['after']]
         if cypher.startswith("MERGE (m:KognosMeta {index_id: $index_id, key: 'note_event_seq'})"):
@@ -363,8 +368,10 @@ class FakeNeo4jDriver:
             return [dict(note_id=n['note_id'], content_hash=n['content_hash']) for n in self.notes.values() if owns(n) and n.get('indexed')]
         def allowed(n):
             if not owns(n) or not n.get('indexed'): return False
-            event = self.end_records.get((namespace, n['note_id']))
-            if event and _instant(params['recorded']) >= _instant(event['recorded_until']) and _instant(params['valid']) >= _instant(event['valid_to']): return False
+            current = self.end_records.get((namespace, n['note_id']))
+            replaced = [h for h in self.end_history if h['index_id'] == namespace and h['note_id'] == n['note_id']]
+            for event in ([current] if current else []) + replaced:
+                if _instant(params['recorded']) >= _instant(event['recorded_until']) and _instant(params['valid']) >= _instant(event['valid_to']): return False
             if params['collections'] is not None and n['collection'] not in params['collections']: return False
             if params['zones'] is not None and not set(n.get('zones', [])).intersection(params['zones']): return False
             if n['classification'] not in params['classifications'] or n['approval_status'] not in params['statuses']: return False

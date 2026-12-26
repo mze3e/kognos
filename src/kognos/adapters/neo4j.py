@@ -13,7 +13,7 @@ from typing import Any
 
 from ..index import PARSER_VERSION, search_terms
 from ..models import CLASSIFICATIONS, CatalogFilter, NeighbourHit, SearchHit, classification_at_most
-from ..vault import _instant, extract_links, load_note, parse_front_matter, vault_paths, read_end_records, read_unconflicted_end_records
+from ..vault import _instant, extract_links, load_note, parse_front_matter, vault_paths, read_end_records, read_unconflicted_end_records, read_replaced_closures
 
 
 # All values, including authorization parameters, are supplied separately to Cypher.
@@ -27,7 +27,8 @@ AND (n.valid_to IS NULL OR datetime($valid) < datetime(replace(n.valid_to, ' ', 
 AND (n.recorded_at IS NULL OR datetime(replace(n.recorded_at, ' ', 'T')) <= datetime($recorded))
 AND (n.recorded_until IS NULL OR datetime($recorded) < datetime(replace(n.recorded_until, ' ', 'T')))
 AND (n.run_id IS NULL OR n.run_id = '' OR n.expires_at IS NOT NULL OR (n.source_ref IS NOT NULL AND n.source_ref <> '') OR (n.verifier IS NOT NULL AND n.verifier <> '') OR (n.knowledge_lead_approval IS NOT NULL AND n.knowledge_lead_approval <> ''))
-AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_id}) WHERE datetime($recorded) >= datetime(c.recorded_until) AND datetime($valid) >= datetime(c.valid_to) }"""
+AND NOT EXISTS { MATCH (c:KognosEndRecord {index_id: $index_id, note_id: n.note_id}) WHERE datetime($recorded) >= datetime(c.recorded_until) AND datetime($valid) >= datetime(c.valid_to) }
+AND NOT EXISTS { MATCH (h:KognosEndHistory {index_id: $index_id, note_id: n.note_id}) WHERE datetime($recorded) >= datetime(h.recorded_until) AND datetime($valid) >= datetime(h.valid_to) }"""
 
 
 class Neo4jIndexBackend:
@@ -80,6 +81,7 @@ class Neo4jIndexBackend:
         self._run('CREATE CONSTRAINT kognos_meta_identity IF NOT EXISTS FOR (m:KognosMeta) REQUIRE (m.index_id, m.key) IS UNIQUE')
         self._run('DROP CONSTRAINT kognos_note_event_identity IF EXISTS')
         self._run('CREATE INDEX kognos_note_event_key IF NOT EXISTS FOR (e:KognosNoteEvent) ON (e.index_id, e.note_id, e.field)')
+        self._run('CREATE INDEX kognos_end_history_note IF NOT EXISTS FOR (h:KognosEndHistory) ON (h.index_id, h.note_id)')
 
     def _transaction(self, action):
         for attempt in range(8):
@@ -314,6 +316,7 @@ RETURN properties(n) AS source, properties(n2) AS target, properties(e) AS edge,
             self._run('MATCH (n:KognosNote {index_id: $index_id}) DETACH DELETE n')
             for note in notes: self.index_note(note)
             self.sync_end_records(records)
+            self.sync_closure_history(read_replaced_closures(root))
             for event in records:
                 self._emit_closure_signal(event)
             self._run('MERGE (m:KognosMeta {index_id: $index_id, key: $key}) SET m.value = $value', {'key': 'vault_root', 'value': str(root)})
@@ -425,6 +428,9 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
     def replace_end_record(self, event):
         def write():
             self._lock_closures()
+            replaced = self.get_end_record(event['note_id'])
+            if replaced:
+                self._keep_closure(event['note_id'], replaced)
             stored = {**event, 'valid_to': _instant(event['valid_to']).isoformat(), 'recorded_until': _instant(event['recorded_until']).isoformat()}
             self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) SET e.valid_to = $valid_to, e.recorded_until = $recorded_until, e.event_json = $event_json', {**stored, 'event_json': json.dumps(event)})
             self._emit_closure_signal(event)
@@ -433,6 +439,16 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
     def get_end_record(self, note_id):
         rows = self._run('MATCH (e:KognosEndRecord {index_id: $index_id, note_id: $note_id}) RETURN e.event_json AS event_json', {'note_id': note_id})
         return json.loads(rows[0]['event_json']) if rows else None
+
+    def _keep_closure(self, note_id, event):
+        stored = {key: _instant(event[key]).isoformat() for key in ('valid_to', 'recorded_until')}
+        self._run('CREATE (h:KognosEndHistory {index_id: $index_id, note_id: $note_id, valid_to: $valid_to, recorded_until: $recorded_until})', {'note_id': note_id, **stored})
+
+    def sync_closure_history(self, history):
+        self._run('MATCH (h:KognosEndHistory {index_id: $index_id}) DELETE h')
+        for note_id, events in history.items():
+            for event in events:
+                self._keep_closure(note_id, event)
 
     def sync_end_records(self, records):
         self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) DELETE e')
@@ -488,6 +504,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             if not ledger_conflict:
                 try:  # Read and check again under the lock, so no committed closure is dropped or replaced.
                     records = read_unconflicted_end_records(root, self.get_end_record)
+                    replaced = read_replaced_closures(root)
                     # An overlapping sync may have reported a conflict that is gone now.
                     self._run('MATCH (m:KognosMeta {index_id: $index_id, key: $key}) DELETE m', {'key': 'ledger_error'})
                 except ValueError as exc:
@@ -500,6 +517,7 @@ CREATE (s:KognosSignal {index_id: $index_id, id: m.value, event_type: $event_typ
             if not ledger_conflict:
                 known = {row['note_id'] for row in self._run('MATCH (e:KognosEndRecord {index_id: $index_id}) RETURN e.note_id AS note_id')}
                 self.sync_end_records(records)
+                self.sync_closure_history(replaced)
             rows = self._run('MATCH (n:KognosNote {index_id: $index_id}) WHERE n.indexed = true RETURN n.note_id AS note_id, n.content_hash AS content_hash')
             existing = {r['note_id']: r['content_hash'] for r in rows}
             paths = {p.relative_to(root).with_suffix('').as_posix(): p for p in vault_paths(root)}
