@@ -1256,3 +1256,54 @@ def test_a_replacement_during_a_past_date_read_cannot_hide_the_closure_it_replac
     finally:
         other.close()
         index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("failure", ["synced", "stopped"])
+def test_a_supersede_that_never_wrote_its_replacement_can_be_retried(tmp_path, monkeypatch, kind, failure):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index(kind, tmp_path)
+    try:
+        index.sync_vault(root)
+        import kognos.vault
+        publish = kognos.vault.publish_file
+        service = FirmBrainService(index, gate=ALLOW)
+        payload = {"note_id": "a2", "body": "new"}
+
+        def fails(temporary, path):
+            if path.name != "a2.md":
+                return publish(temporary, path)
+            if failure == "stopped":
+                raise KeyboardInterrupt  # The process dies: nothing is rolled back.
+            index.sync_vault(root)
+            raise OSError("disk full")
+
+        with monkeypatch.context() as broken:
+            broken.setattr(kognos.vault, "publish_file", fails)
+            with pytest.raises(KeyboardInterrupt if failure == "stopped" else OSError):
+                service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        logged = read_end_records(root)
+        failed_at = datetime.now(timezone.utc)
+
+        other = _caller(caller_id="someone-else")
+        for caller, kwargs in ((other, {"supersedes_payload": payload}),
+                               (_caller(), {"supersedes_payload": {"note_id": "a3", "body": "new"}}),
+                               (_caller(), {})):
+            with pytest.raises(ValueError, match="already closed"):
+                service.append_end_record(caller, root, "a", **kwargs)
+        with pytest.raises(ValueError, match="keep the recorded valid_to"):
+            service.append_end_record(_caller(), root, "a", valid_to="2099-01-01T00:00:00+00:00", supersedes_payload=payload)
+        assert not (root / "a2.md").exists()
+
+        result = service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+        assert result["superseding_note_id"] == "a2" and result["retry_decision_id"]
+        assert read_end_records(root) == logged and index.get_end_record("a")
+        replacement = load_note(root / "a2.md", root)
+        assert datetime.fromisoformat(str(replacement.front_matter.recorded_at).replace("Z", "+00:00")) >= failed_at
+        assert index.get_note("a2")
+        with pytest.raises(ValueError, match="already closed"):
+            service.append_end_record(_caller(), root, "a", supersedes_payload=payload)
+    finally:
+        index.close()

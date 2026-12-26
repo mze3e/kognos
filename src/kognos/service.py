@@ -964,7 +964,7 @@ class FirmBrainService:
     def append_end_record(self, caller, vault_root, note_id, valid_to=None, recorded_until=None, reason="", supersedes_payload=None):
         """Close a note by appending an auditable vault event."""
         from pathlib import Path
-        from .vault import load_note, write_end_record, read_end_records, stage_file, publish_file
+        from .vault import load_note, write_end_record, read_end_record_history, stage_file, publish_file
 
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
@@ -986,10 +986,24 @@ class FirmBrainService:
         if any(not classification_at_most(section.classification, caller.max_classification) for section in original.sections):
             raise AccessDeniedError("Note section outside caller scope")
         validate_tier("institutional", {"knowledge_lead_approval": decision.get("knowledge_lead_approval")}, caller.caller_id)
-        if self.index.get_end_record(note_id) or any(e["note_id"] == note_id for e in read_end_records(root)):
-            raise ValueError("Note is already closed")
+        history = read_end_record_history(root).get(note_id, [])
+        unfinished = None  # A supersede that logged the closure but never wrote its replacement.
+        if history or self.index.get_end_record(note_id):
+            new_id = supersedes_payload.get("note_id") if isinstance(supersedes_payload, dict) else None
+            unfinished = next((e for e in history if new_id and e.get("superseding_note_id") == new_id and e.get("actor") == caller.caller_id), None)
+            if not unfinished or (root / (new_id + ".md")).exists() or self.index.get_note(new_id):
+                raise ValueError("Note is already closed")
         closed_at = datetime.now(timezone.utc)  # After the gate, however long it took.
-        valid_to, recorded_until = end_times(note, valid_to, recorded_until, now=closed_at)
+        if unfinished:
+            for name, given in (("valid_to", valid_to), ("recorded_until", recorded_until)):
+                if given and _instant(str(given)) != _instant(unfinished[name]):
+                    raise ValueError(f"A retry must keep the recorded {name}")
+            valid_to, recorded_until = unfinished["valid_to"], unfinished["recorded_until"]
+            # The replacement was not known before now, so it is not recorded as if it were.
+            recorded_at = max(recorded_until, closed_at.isoformat(), key=_instant)
+        else:
+            valid_to, recorded_until = end_times(note, valid_to, recorded_until, now=closed_at)
+            recorded_at = recorded_until
         replacement_path = None
         replacement = None
         replacement_created = False
@@ -1011,7 +1025,7 @@ class FirmBrainService:
                 if not replacement_path.is_relative_to(root) or not replacement_path.parent.is_dir() or self.index.get_note(new_id):
                     raise ValueError("Invalid or existing replacement")
                 fields = {key: getattr(original.front_matter, key) for key in ("title", "ontology_class", "collection", "classification", "owner", "source_ref", "approval_status", "retention_date") if getattr(original.front_matter, key) is not None}
-                fields.update(zones=note["zones"], valid_from=valid_to, recorded_at=recorded_until, supersedes=note_id)
+                fields.update(zones=note["zones"], valid_from=valid_to, recorded_at=recorded_at, supersedes=note_id)
                 if original.front_matter.extra.get("expires_at"):
                     fields["expires_at"] = original.front_matter.extra["expires_at"]
                 fields.update({k: v for k, v in supersedes_payload.items() if k not in ("note_id", "body", "supersedes", "valid_from", "recorded_at", "valid_to", "recorded_until")})
@@ -1042,6 +1056,14 @@ class FirmBrainService:
                 event["superseding_note_id"] = new_id
             if replacement is not None:
                 staged = stage_file(replacement_path, text)
+            if unfinished:
+                # The closure already stands: only the replacement is written, and it stays.
+                publish_file(staged, replacement_path)
+                if self.index.get_end_record(note_id):
+                    self.index.index_note(replacement)
+                else:
+                    self._record_closure(unfinished, replacement)
+                return {**unfinished, "retry_decision_id": decision["decision_id"], "retry_evidence_id": decision["evidence_id"]}
             ledger_path = write_end_record(root, event)
             try:
                 if replacement is not None:
