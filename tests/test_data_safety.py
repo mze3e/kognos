@@ -1,12 +1,16 @@
 """Failure and upgrade paths that must not lose or strand data."""
 import base64
 import json
+import os
+import threading
 from pathlib import Path
 
 import pytest
 
 from kognos import CatalogFilter, FirmBrainService, SqliteIndex
-from kognos.vault import read_end_records, write_end_record
+from kognos import vault
+from kognos.service import NotFoundError
+from kognos.vault import load_note, read_end_records, write_end_record
 
 from test_step5_opus_fixes import ALLOW, _caller, _live_index
 
@@ -996,3 +1000,170 @@ def test_a_clean_sync_clears_a_conflict_reported_while_it_waited(tmp_path, monke
         assert index.stats()["status"] == "ok"
     finally:
         index.close()
+
+
+@pytest.mark.skipif("postgres" not in BACKENDS, reason="needs PostgreSQL")
+@pytest.mark.parametrize("write", ["index_note", "remove_note"])
+def test_a_note_write_waits_its_turn_behind_a_sync_or_rebuild(tmp_path, write):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = _live_index("postgres", tmp_path)
+    holder = type(index)(os.environ["KOGNOS_TEST_POSTGRES_DSN"], graph_name=index.graph_name)
+    try:
+        index.sync_vault(root)
+        argument = load_note(root / "a.md", root) if write == "index_note" else "a"
+        holder._lock_closures()  # A sync or rebuild in progress.
+        done = threading.Event()
+        worker = threading.Thread(target=lambda: (getattr(index, write)(argument), done.set()), daemon=True)
+        worker.start()
+        assert not done.wait(1)  # No row is written until the lock is free.
+        holder._commit()
+        assert done.wait(10)
+    finally:
+        holder.close()
+        index.close()
+
+
+SIGNAL = ("---\ncollection: policies\nzones: [advisory]\nclassification: internal\napproval_status: {}\n"
+          "ontology_class: Signal\nrecorded_at: 2020-01-01T00:00:00+00:00\n---\nbody\n")
+
+
+@pytest.mark.skipif("postgres" not in BACKENDS, reason="needs PostgreSQL")
+def test_a_signal_note_removed_during_a_poll_does_not_break_it(tmp_path, monkeypatch):
+    root = tmp_path / "vault"
+    root.mkdir()
+    for name in "ab":
+        (root / f"{name}.md").write_text(SIGNAL.format("approved"))
+    index = _live_index("postgres", tmp_path)
+    other = type(index)(os.environ["KOGNOS_TEST_POSTGRES_DSN"], graph_name=index.graph_name)
+    try:
+        index.sync_vault(root)
+        original = index.get_note
+
+        def remove_then_read(note_id):
+            monkeypatch.setattr(index, "get_note", original)
+            other.remove_note("b")
+            return original(note_id)
+
+        monkeypatch.setattr(index, "get_note", remove_then_read)
+        FirmBrainService(index, gate=ALLOW).list_signals_since(_caller())
+    finally:
+        other.close()
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+@pytest.mark.parametrize("limit", [1, 50])
+def test_a_consumer_catching_up_gets_one_event_for_a_re_approved_note(tmp_path, kind, limit):
+    root = tmp_path / "vault"
+    root.mkdir()
+    index = _live_index(kind, tmp_path)
+    try:
+        for status in ("approved", "withdrawn", "approved", "withdrawn", "approved"):
+            (root / "a.md").write_text(SIGNAL.format(status))
+            index.sync_vault(root)
+        seen, _ = _drain_with(FirmBrainService(index, gate=ALLOW), limit)
+        assert seen == ["a"]
+    finally:
+        index.close()
+
+
+def _drain_with(service, limit):
+    seen, cursor = [], None
+    while True:
+        page = service.list_signals_since(_caller(), cursor, limit=limit)
+        seen += [s["note_id"] for s in page["signals"]]
+        cursor = page["next_cursor"]
+        if not page["has_more"]:
+            return seen, cursor
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_deprecating_over_an_unsynced_planned_closure_stops_serving(tmp_path, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+        later = "2099-01-01T00:00:00+00:00"
+        write_end_record(root, {"note_id": note_id, "valid_to": later, "recorded_until": later})
+        service.deprecate_playbook(reviewer, "guide", "1")
+        assert index.get_end_record(note_id)
+        caller = _caller(collections=["policies", "playbooks"])
+        assert not service.get_context_pack(caller, "research", query="body")["passages"]
+    finally:
+        index.close()
+
+
+@pytest.mark.parametrize("kind", BACKENDS)
+def test_deprecating_survives_a_sync_that_imports_the_planned_closure_meanwhile(tmp_path, monkeypatch, kind):
+    root, index, service, reviewer = _in_review(kind, tmp_path)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+        later = "2099-01-01T00:00:00+00:00"
+        write_end_record(root, {"note_id": note_id, "valid_to": later, "recorded_until": later})
+        original = vault.write_linked_end_record
+
+        def sync_first(*args):
+            index.sync_vault(root)  # Another caller's sync, before this closure is written.
+            return original(*args)
+
+        monkeypatch.setattr(vault, "write_linked_end_record", sync_first)
+        service.deprecate_playbook(reviewer, "guide", "1")
+        caller = _caller(collections=["policies", "playbooks"])
+        assert not service.get_context_pack(caller, "research", query="body")["passages"]
+    finally:
+        index.close()
+
+
+def test_a_late_submit_cannot_undo_a_deprecation(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(root)
+    service = FirmBrainService(index, gate=ALLOW)
+    scope = dict(collections=["policies", "playbooks"])
+    author, reviewer = _caller(**scope), _caller(caller_id="rev", **scope)
+    service.create_playbook_draft(author, "g", "t", "b", "1", "policies", ["advisory"], "internal")
+    original, workers = index.record_signal, []
+
+    def other():
+        own = SqliteIndex(tmp_path / "db")
+        late = FirmBrainService(own, gate=ALLOW)
+        for step, caller in ((late.submit_playbook_for_review, author), (late.publish_playbook, reviewer),
+                             (late.deprecate_playbook, reviewer)):
+            try:
+                step(caller, "g", "1")
+            except ValueError:
+                pass
+        own.close()
+
+    def record_while_another_caller_works(*args):
+        index.record_signal = original
+        workers.append(threading.Thread(target=other, daemon=True))
+        workers[0].start()
+        workers[0].join(2)  # It waits for this submit to finish.
+        return original(*args)
+
+    index.record_signal = record_while_another_caller_works
+    service.submit_playbook_for_review(author, "g", "1")
+    workers[0].join(20)
+    assert service._playbooks()[("g", "1")]["status"] == "deprecated"
+    index.close()
+
+
+def test_underscore_joined_words_count_toward_the_search_term_cap():
+    from kognos.index import MAX_SEARCH_TERMS, search_terms
+    assert search_terms("client_review_guide") == ["client", "review", "guide"]
+    assert len(search_terms("_".join(f"w{i}" for i in range(500)))) == MAX_SEARCH_TERMS
+
+
+def test_applying_an_unknown_proposal_leaves_no_lock_file(tmp_path):
+    root = tmp_path / "vault"
+    root.mkdir()
+    _note(root, "a", "2020-01-01T00:00:00+00:00")
+    index = SqliteIndex(tmp_path / "db")
+    index.sync_vault(root)
+    with pytest.raises(NotFoundError):
+        FirmBrainService(index, gate=ALLOW).apply_proposal(_caller(), "nope", load_note(root / "a.md", root))
+    assert not list(root.glob(".kognos/locks/*"))
+    index.close()

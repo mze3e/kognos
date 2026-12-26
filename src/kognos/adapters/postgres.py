@@ -200,6 +200,8 @@ class PostgresAgeIndexBackend:
             if self.embedding_provider and len(v) != self.embedding_provider.dimensions: raise ValueError("Vector dimension mismatch")
             if info and (len(v) != info[0] or signature != info[1]): raise ValueError("Vector model signature or dimension mismatch")
             if len(v) != len(next(iter(prepared.values()))): raise ValueError("Vector dimension mismatch")
+        # Before any row write, so this cannot deadlock against a sync or rebuild. Embedding stays outside it.
+        self._lock_closures()
         f = note.front_matter
         values = (self.graph_name, note.note_id, str(note.path), f.title or note.note_id, f.ontology_class, f.collection, f.classification, f.zones, f.owner, f.source_ref, f.approval_status, f.retention_date, f.supersedes, note.content_hash, *(_instant(v).isoformat() if v else None for v in (f.valid_from, f.valid_to, f.recorded_at, f.recorded_until)), f.playbook_key, f.version, f.published_at, note.body, note.raw_text, datetime.now(timezone.utc).isoformat())
         columns = 'graph_name,note_id,path,title,ontology_class,collection,classification,zones,owner,source_ref,approval_status,retention_date,supersedes,content_hash,valid_from,valid_to,recorded_at,recorded_until,playbook_key,version,published_at,body,raw_text,indexed_at'
@@ -235,6 +237,7 @@ class PostgresAgeIndexBackend:
             raise
 
     def _remove_note(self, note_id):
+        self._lock_closures()
         for table, key in [('kognos_sections','note_id'), ('kognos_edges','source_id'), ('kognos_vectors','note_id')]:
             self._execute(f"DELETE FROM {table} WHERE graph_name = %s AND {key}=%s", (self.graph_name, note_id,))
         result = self._execute("DELETE FROM kognos_notes WHERE graph_name = %s AND note_id=%s", (self.graph_name, note_id,))
@@ -427,7 +430,7 @@ class PostgresAgeIndexBackend:
 
     def list_signal_notes(self):
         rows = self._execute("SELECT note_id FROM kognos_notes WHERE graph_name = %s AND ontology_class = %s ORDER BY note_id", (self.graph_name, 'Signal')).fetchall()
-        return [self.get_note(row[0]) for row in rows]
+        return [note for row in rows if (note := self.get_note(row[0]))]  # One may be removed between the reads.
 
     def list_signals(self, after_id=0, limit=50):
         rows = self._execute("SELECT id,event_type,payload,created_at FROM kognos_signals WHERE graph_name = %s AND id > %s ORDER BY id LIMIT %s", (self.graph_name, after_id, limit)).fetchall()

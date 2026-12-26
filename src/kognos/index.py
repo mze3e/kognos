@@ -39,7 +39,7 @@ def search_terms(query: str) -> list[str]:
     """
     # Keep the caller's spelling: SQLite cannot fold every letter Python lowercases.
     terms: dict[str, str] = {}
-    for token in re.findall(r"\w+", query, re.UNICODE):
+    for token in re.findall(r"[^\W_]+", query, re.UNICODE):
         # Only ASCII case is certainly folded alike by Python and SQLite.
         terms.setdefault(token.lower() if token.isascii() else token, token)
     return list(terms.values())[:MAX_SEARCH_TERMS]
