@@ -1226,3 +1226,33 @@ def test_a_vault_note_checked_at_a_past_date_keeps_the_end_date_known_then(tmp_p
     note = load_note(root / "a.md", root)
     assert not is_active_at(note, "2100-01-01T00:00:00+00:00", "2022-01-01T00:00:00+00:00")
     assert is_active_at(note, "2098-01-01T00:00:00+00:00", "2022-01-01T00:00:00+00:00")
+
+
+@pytest.mark.skipif("postgres" not in BACKENDS, reason="needs PostgreSQL")
+def test_a_replacement_during_a_past_date_read_cannot_hide_the_closure_it_replaced(tmp_path, monkeypatch):
+    root, index, service, reviewer = _in_review("postgres", tmp_path)
+    other = type(index)(os.environ["KOGNOS_TEST_POSTGRES_DSN"], graph_name=index.graph_name)
+    try:
+        note_id = service.publish_playbook(reviewer, "guide", "1")["citation"]["note_id"]
+        service.append_end_record(_caller(collections=["policies", "playbooks"]), root, note_id, valid_to=END_OF_2099)
+        time.sleep(0.05)
+        planned = datetime.now(timezone.utc).isoformat()
+        time.sleep(0.05)
+        now = datetime.now(timezone.utc).isoformat()
+        replacement = {**index.get_end_record(note_id), "valid_to": now, "recorded_until": now}
+        original, replaced = index._execute, []
+
+        def replace_between_reads(sql, params=()):
+            result = original(sql, params)
+            if "kognos_end_records" in sql and not replaced or "key LIKE" in sql and not replaced:
+                replaced.append(True)
+                other.replace_end_record(replacement)
+            return result
+
+        monkeypatch.setattr(index, "_execute", replace_between_reads)
+        filters = CatalogFilter(as_of_recorded=planned, as_of_valid="2100-01-01T00:00:00+00:00", approval_statuses=["approved"])
+        assert not any(row["note_id"] == note_id for row in index.filter_catalog(filters))
+        assert replaced
+    finally:
+        other.close()
+        index.close()
