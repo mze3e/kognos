@@ -24,7 +24,7 @@ The `IndexBackend` interface defines `index_note`, `remove_note`, `search_text`,
 
 ## Firm Brain MCP contract
 
-Every tool is mounted behind Kognita's proxy and uses its caller scope.
+Behind Kognita's proxy, every tool uses its caller scope. An open vault serves the same tools directly, with `remember` in place of `propose`.
 
 | Tool | Contract |
 | --- | --- |
@@ -73,9 +73,8 @@ Write-back tiers are Working, Relationship, Institutional and Verified fact, eac
 
 ## Running without Kognita
 
-This is planned. Today Kognos has no MCP server, and a write needs a gate.
+`kognos serve` lets any agent store and retrieve directly. The README describes it.
 
-- A Kognos MCP server lets any agent store and retrieve directly.
 - Access is set in the server's configuration, never by what an agent says about itself.
 - Each note stored directly records which agent wrote it and is marked unverified until someone approves it, also if Kognita is connected later.
 - A vault is either open to direct connections or connected to Kognita, never both.
@@ -144,4 +143,4 @@ The current service records proposals, enforces the lock, asks the gate again wh
 
 This connection is not built yet.
 
-Kognita authenticates the agent, constructs `CallerContext`, mounts the dispatcher behind its MCP proxy, applies policy and proposal locks, and handles review and publication. Kognos does not authenticate callers itself. The index returns scoped citations and classification metadata to the proxy; health and signals support operational monitoring. Kognita remains independently importable without loading Kognos.
+Kognita authenticates the agent, constructs `CallerContext`, mounts the dispatcher behind its MCP proxy, applies policy and proposal locks, and handles review and publication. Kognos does not authenticate callers itself in this setup. The index returns scoped citations and classification metadata to the proxy; health and signals support operational monitoring. Kognita remains independently importable without loading Kognos.

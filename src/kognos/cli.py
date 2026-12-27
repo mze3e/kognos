@@ -55,6 +55,14 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--zone", action="append", required=True)
     review.add_argument("--ceiling", choices=("public", "internal", "confidential", "restricted"), required=True)
     review.add_argument("--status", default="in_review")
+    access = commands.add_parser("access", help="open a vault to direct connections, or keep it for Kognita")
+    access.add_argument("mode", nargs="?", choices=("open", "connected"), help="omit to show the current mode")
+    access.add_argument("--vault", required=True)
+    serve = commands.add_parser("serve", help="serve an open vault to agents over MCP")
+    serve.add_argument("--config", required=True)
+    transport = serve.add_mutually_exclusive_group(required=True)
+    transport.add_argument("--agent", help="serve this agent over standard input and output")
+    transport.add_argument("--http", type=int, metavar="PORT", help="serve agents with a token on this machine")
     return parser
 
 
@@ -83,6 +91,36 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Database error: {exc}")
                 ok = False
         return 0 if ok else 1
+    if args.command == "access":
+        from .writeback import is_open, set_open
+        root = Path(args.vault).resolve()
+        if not root.is_dir():
+            print("Error: Vault not found", file=sys.stderr)
+            return 1
+        try:
+            if args.mode:
+                set_open(root, args.mode == "open")
+        except OSError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        print("open: agents connect directly" if is_open(root) else "connected: only Kognita connects")
+        return 0
+    if args.command == "serve":
+        from .server import DirectServer, http_server, load_config, serve_stdio
+        try:
+            server = DirectServer(load_config(args.config))
+            if args.agent:
+                serve_stdio(server, args.agent)
+            else:
+                with http_server(server, args.http) as http:
+                    print(f"Kognos: http://127.0.0.1:{http.server_port}/mcp", file=sys.stderr)
+                    http.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        except (ValueError, OSError, OverflowError, sqlite3.Error) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        return 0
     if args.command == "index":
         index = None
         try:

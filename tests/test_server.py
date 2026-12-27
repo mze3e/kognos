@@ -1,0 +1,254 @@
+import http.client
+import io
+import json
+import subprocess
+import sys
+import threading
+
+import pytest
+
+from kognos.cli import main
+from kognos.index import SqliteIndex
+from kognos.models import CallerContext
+from kognos.server import MAX_MESSAGE, ConfigError, DirectServer, http_server, load_config, serve_stdio
+from kognos.service import AccessDeniedError, FirmBrainService, dispatch_mcp_tool
+from kognos.vault import load_note
+from kognos.writeback import GateDecision, OpenGate, set_open
+
+TOKENS = {"HELPER_TOKEN": "helper-token-0123456789", "READER_TOKEN": "reader-token-0123456789"}
+CONFIG = {"vault": "vault", "db": "k.sqlite3", "agents": {
+    "helper": {"token_env": "HELPER_TOKEN", "collections": ["research"], "zones": ["team"], "max_classification": "confidential",
+               "write": {"collection": "research", "zones": ["team"], "classification": "internal"}},
+    "second": {"collections": ["research"], "zones": ["team"], "max_classification": "internal", "write": {"collection": "research", "zones": ["team"], "classification": "internal"}},
+    "reader": {"token_env": "READER_TOKEN", "collections": ["research"], "zones": ["team"], "max_classification": "internal"},
+    "outsider": {"collections": ["other"], "zones": ["team"], "max_classification": "restricted"}}}
+
+
+@pytest.fixture
+def home(tmp_path):
+    (tmp_path / "vault").mkdir()
+    (tmp_path / "vault" / "guide.md").write_text("---\ntitle: Guide\ncollection: research\nclassification: internal\nzones: [team]\napproval_status: approved\n---\nCopper is mined in Chile.\n")
+    (tmp_path / "vault" / "secret.md").write_text("---\ntitle: Secret\ncollection: research\nclassification: restricted\nzones: [team]\napproval_status: approved\n---\nCopper secret.\n")
+    (tmp_path / "config.json").write_text(json.dumps(CONFIG))
+    set_open(tmp_path / "vault", True)
+    return tmp_path
+
+
+@pytest.fixture
+def server(home):
+    return DirectServer(load_config(home / "config.json"))
+
+
+def call(server, agent, tool, **arguments):
+    answer = server.handle(server.config.agents[agent], {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": tool, "arguments": arguments}})
+    result = answer["result"]
+    return result["content"][0]["text"] if result["isError"] else result["structuredContent"]
+
+
+def found(server, agent, query):
+    return {p["note_id"]: p for p in call(server, agent, "get_context_pack", purpose=query)["passages"]}
+
+
+def test_store_and_find(home, server):
+    stored = call(server, "helper", "remember", title="Copper price", text="Copper rose [[guide]].", source="desk")
+    assert stored["stored"] == "new" and stored["verified"] is False
+    hits = found(server, "reader", "copper")
+    assert set(hits) == {"guide", stored["note_id"]}
+    assert hits["guide"]["verified"] is True and "written_by" not in hits["guide"]
+    assert hits[stored["note_id"]]["verified"] is False and hits[stored["note_id"]]["written_by"] == "helper"
+    front = load_note(home / "vault" / f"{stored['note_id']}.md", home / "vault").front_matter
+    assert (front.approval_status, front.source_ref, front.classification, front.extra["written_by"]) == ("draft", "desk", "internal", "helper")
+    assert found(server, "outsider", "copper") == {}
+    assert call(server, "outsider", "get_passage", ref=stored["note_id"]) == "Passage unavailable"
+    again = call(server, "helper", "remember", title="Copper price", text="Copper rose [[guide]].", source="desk")
+    assert again["note_id"] == stored["note_id"] and again["stored"] == "already"
+    assert len(list((home / "vault" / "direct").rglob("*.md"))) == 1
+
+
+def test_a_person_verifies_by_editing_the_vault(home, server):
+    note_id = call(server, "helper", "remember", title="Tin", text="Tin fact.")["note_id"]
+    path = home / "vault" / f"{note_id}.md"
+    path.write_text(path.read_text().replace('"draft"', '"approved"'))
+    assert found(server, "reader", "tin")[note_id]["verified"] is True
+    assert "only your own unverified" in call(server, "helper", "remember", title="Tin", text="Other.", replaces=note_id)
+
+
+def test_replace_own_note_only(home, server):
+    first = call(server, "helper", "remember", title="Zinc", text="Zinc is red.")["note_id"]
+    for agent, target in (("second", first), ("helper", "guide"), ("helper", "missing")):
+        assert "only your own unverified" in call(server, agent, "remember", title="Zinc", text="Zinc is green.", replaces=target)
+    assert set(found(server, "helper", "zinc")) == {first}
+    second = call(server, "helper", "remember", title="Zinc", text="Zinc is blue.", replaces=first)
+    assert set(found(server, "helper", "zinc")) == {second["note_id"]}
+    assert call(server, "helper", "remember", title="Zinc", text="Zinc is blue.", replaces=first) == {**second, "stored": "already"}
+    assert "already been replaced" in call(server, "helper", "remember", title="Zinc", text="Zinc is grey.", replaces=first)
+    # An ended note can be stated again, as a new note.
+    back = call(server, "helper", "remember", title="Zinc", text="Zinc is red.")
+    assert back["stored"] == "new" and back["note_id"] != first
+    assert (home / "vault" / f"{first}.md").exists()
+
+
+def test_interrupted_replacement_is_finished_by_the_same_request(home, server, monkeypatch):
+    first = call(server, "helper", "remember", title="Lead", text="Lead one.")["note_id"]
+    monkeypatch.setattr("kognos.server.write_end_record", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+    assert call(server, "helper", "remember", title="Lead", text="Lead two.", replaces=first) == "Kognos could not complete the request"
+    monkeypatch.undo()
+    second = call(server, "helper", "remember", title="Lead", text="Lead two.", replaces=first)
+    assert second["stored"] == "already" and set(found(server, "helper", "lead")) == {second["note_id"]}
+
+
+def test_agents_cannot_choose_their_access(home, server):
+    assert call(server, "reader", "remember", title="x", text="y") == "This agent may only read"
+    assert "Unknown" in call(server, "helper", "remember", title="x", text="y", approval_status="approved")
+    assert "Unknown" in call(server, "helper", "get_context_pack", purpose="copper", caller="admin")
+    assert "use remember" in call(server, "helper", "propose", kind="working", payload={"a": 1})
+    assert call(server, "helper", "apply_writeback") == "Unknown tool"
+    assert set(found(server, "helper", "copper")) == {"guide"}
+    note_id = call(server, "helper", "remember", title='x: "y" --- #', text="---\napproval_status: approved\nclassification: public\n---\nbody")["note_id"]
+    front = load_note(home / "vault" / f"{note_id}.md", home / "vault").front_matter
+    assert (front.title, front.approval_status, front.classification) == ('x: "y" --- #', "draft", "internal")
+    assert note_id.startswith("direct/helper/")
+    health = call(server, "helper", "health")
+    assert str(home) not in json.dumps(health) and "notes_count" not in health and "note_count" not in health
+
+
+@pytest.mark.parametrize("arguments", [{"title": "a\nb", "text": "x"}, {"title": " ", "text": "x"}, {"title": "a", "text": " "}, {"title": "a" * 201, "text": "x"},
+                                       {"title": "a", "text": "x" * 70000}, {"title": "a", "text": "x\0"}, {"title": "a", "text": "\ud800"}, {"title": "a"}, {"title": 1, "text": "x"},
+                                       {"title": "a", "text": "x", "expires_at": "2020-01-01"}, {"title": "a", "text": "x", "expires_at": "soon"}, {"title": "a", "text": "x", "source": "a\u2028b"}])
+def test_bad_notes_are_refused(home, server, arguments):
+    assert isinstance(call(server, "helper", "remember", **arguments), str)
+    assert not (home / "vault" / "direct").exists()
+
+
+def test_a_vault_is_open_or_connected_never_both(home, server):
+    vault = home / "vault"
+    caller = CallerContext("helper", "p", ["research"], ["team"], "internal", allow_drafts=True)
+    index = SqliteIndex(home / "k.sqlite3")
+    gate = lambda **_: GateDecision("ALLOW", "d", "e", knowledge_lead_approval="lead")
+    note = load_note(vault / "new.md", vault, data=b"---\ncollection: research\nclassification: internal\nzones: [team]\napproval_status: draft\nwritten_by: helper\nexpires_at: 2999-01-01\n---\nx\n")
+    governed, direct = FirmBrainService(index, gate=gate), FirmBrainService(index, gate=OpenGate())
+    # Open: a Kognita connection can neither read nor write.
+    for attempt in (lambda: dispatch_mcp_tool(governed, caller, "get_context_pack", {"purpose": "copper"}), lambda: governed.propose(caller, "working", {"expires_at": "2999-01-01"}),
+                    lambda: governed.apply_writeback(caller, "working", note), lambda: governed.append_end_record(caller, vault, "guide"),
+                    lambda: governed.create_playbook_draft(caller, "k", "t", "b", "1", "research", ["team"])):
+        with pytest.raises(AccessDeniedError):
+            attempt()
+    # Even there, a direct connection can only add its own unverified note.
+    for attempt in (lambda: direct.propose(caller, "working", {"expires_at": "2999-01-01"}), lambda: direct.apply_writeback(caller, "working", note), lambda: direct.append_end_record(caller, vault, "guide")):
+        with pytest.raises(PermissionError):
+            attempt()
+    set_open(vault, False)
+    assert "no longer open" in call(server, "helper", "get_context_pack", purpose="copper")
+    with pytest.raises(AccessDeniedError):
+        DirectServer(server.config)
+    with pytest.raises(AccessDeniedError):
+        direct.apply_writeback(caller, "direct", note)
+    with pytest.raises(AccessDeniedError):
+        governed.apply_writeback(caller, "direct", note)
+    assert dispatch_mcp_tool(governed, caller, "get_context_pack", {"purpose": "copper"})["passages"]
+    assert not (vault / "new.md").exists()
+
+
+def test_notes_stay_unverified_after_kognita_is_connected(home, server):
+    note_id = call(server, "helper", "remember", title="Iron", text="Iron claim.")["note_id"]
+    set_open(home / "vault", False)
+    service = FirmBrainService(SqliteIndex(home / "k.sqlite3"))
+    seen = lambda drafts: [p["note_id"] for p in service.get_context_pack(CallerContext("a", "p", ["research"], ["team"], "internal", allow_drafts=drafts), "iron")["passages"]]
+    assert seen(False) == [] and seen(True) == [note_id]
+
+
+def change(**entry):
+    return {**CONFIG, "agents": {"helper": {**CONFIG["agents"]["helper"], **entry}}}
+
+
+@pytest.mark.parametrize("config", [
+    {**CONFIG, "extra": 1}, {**CONFIG, "agents": {}}, {**CONFIG, "vault": "missing"}, {**CONFIG, "agents": {"../x": CONFIG["agents"]["reader"]}},
+    change(token="secret"), change(token_env="not a name"), change(collections=[]), change(zones="team"), change(max_classification="top"),
+    change(write={"collection": "other", "zones": ["team"], "classification": "internal"}), change(write={"collection": "research", "zones": ["else"], "classification": "internal"}),
+    change(write={"collection": "research", "zones": ["team"], "classification": "restricted"}), change(collections=["playbooks"], write={"collection": "playbooks", "zones": ["team"], "classification": "internal"})])
+def test_bad_configuration_is_refused(home, config):
+    (home / "config.json").write_text(json.dumps(config))
+    with pytest.raises(ConfigError):
+        load_config(home / "config.json")
+
+
+def test_protocol(server):
+    agent = server.config.agents["helper"]
+    ask = lambda method, params=None, **extra: server.handle(agent, {"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}, **extra})
+    assert ask("initialize", {"protocolVersion": "2025-03-26"})["result"]["protocolVersion"] == "2025-03-26"
+    assert ask("initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"] == "2025-11-25"
+    names = {tool["name"] for tool in ask("tools/list")["result"]["tools"]}
+    assert "remember" in names and "propose" not in names
+    assert "remember" not in {tool["name"] for tool in server.handle(server.config.agents["reader"], {"jsonrpc": "2.0", "id": 1, "method": "tools/list"})["result"]["tools"]}
+    assert ask("nope")["error"]["code"] == -32601
+    assert server.handle(agent, {"jsonrpc": "2.0", "method": "notifications/initialized"}) is None
+    assert server.handle(agent, {"jsonrpc": "2.0", "method": "tools/call", "params": {"name": "remember", "arguments": {"title": "a", "text": "b"}}}) is None
+    assert found(server, "helper", "b") == {}
+    assert len(server.handle(agent, [{"jsonrpc": "2.0", "id": i, "method": "ping"} for i in (1, 2)])) == 2
+    for bad in ([], [{}] * 21, 5, {"id": 1}, {"jsonrpc": "2.0", "id": None, "method": "ping"}, {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": 1}}):
+        assert "error" in server.handle(agent, bad)
+
+
+def test_stdio(server):
+    lines = [b'{"jsonrpc":"2.0","id":1,"method":"ping"}\n', b"\n", b"{bad\n", b"[" * 100000 + b"\n", b"x" * (MAX_MESSAGE + 5) + b"\n", b'{"jsonrpc":"2.0","id":2,"method":"ping"}\n']
+    sink = io.BytesIO()
+    serve_stdio(server, "helper", io.BytesIO(b"".join(lines)), sink)
+    answers = [json.loads(line) for line in sink.getvalue().splitlines()]
+    assert [a.get("error", {}).get("code", a["id"]) for a in answers] == [1, -32700, -32700, -32600, 2]
+    with pytest.raises(ConfigError):
+        serve_stdio(server, "nobody", io.BytesIO(), sink)
+
+
+def test_http(home, server):
+    ping = b'{"jsonrpc":"2.0","id":1,"method":"ping"}'
+    with http_server(server, 0, TOKENS) as http_:
+        threading.Thread(target=http_.serve_forever, daemon=True).start()
+        assert http_.server_address[0] == "127.0.0.1"
+
+        def ask(body=ping, method="POST", path="/mcp", token="HELPER_TOKEN", **headers):
+            link = http.client.HTTPConnection("127.0.0.1", http_.server_port, timeout=10)
+            link.request(method, path, body, {**({"Authorization": "Bearer " + TOKENS.get(token, token)} if token else {}), **{k.replace("_", "-"): v for k, v in headers.items()}})
+            reply = link.getresponse()
+            raw = reply.read()
+            link.close()
+            return reply.status, json.loads(raw) if raw else None
+
+        assert ask() == (200, {"jsonrpc": "2.0", "id": 1, "result": {}})
+        assert ask(MCP_Protocol_Version="2025-03-26")[0] == 200
+        assert [ask(token=None)[0], ask(token="wrong")[0], ask(token="")[0], ask(Origin="http://evil.example")[0], ask(path="/x")[0], ask(method="GET")[0], ask(MCP_Protocol_Version="1")[0],
+                ask(body=b"{bad")[0], ask(body=b"[" * 100000)[0], ask(body=b'{"jsonrpc":"2.0","method":"notifications/initialized"}')[0], ask(Content_Length=str(MAX_MESSAGE + 1))[0]] == [401, 401, 401, 403, 404, 405, 400, 400, 400, 202, 413]
+        store = lambda i, token="HELPER_TOKEN": ask(json.dumps({"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "remember", "arguments": {"title": "Same" if i % 2 else f"N{i}", "text": "Parallel."}}}).encode(), token=token)
+        assert store(1, "READER_TOKEN")[1]["result"]["isError"]
+        results = []
+        threads = [threading.Thread(target=lambda i=i: results.append(store(i))) for i in range(12)]
+        for t in threads: t.start()
+        for t in threads: t.join()
+        assert all(status == 200 and not body["result"]["isError"] for status, body in results)
+        http_.shutdown()
+    assert len(list((home / "vault" / "direct").rglob("*.md"))) == 7
+
+
+@pytest.mark.parametrize("env", [{}, {"HELPER_TOKEN": "short", "READER_TOKEN": TOKENS["READER_TOKEN"]}, {"HELPER_TOKEN": TOKENS["READER_TOKEN"], "READER_TOKEN": TOKENS["READER_TOKEN"]}])
+def test_http_needs_good_tokens(server, env):
+    with pytest.raises(ConfigError):
+        http_server(server, 0, env)
+
+
+def test_command_line(home, capsys):
+    vault, config = str(home / "vault"), str(home / "config.json")
+    assert main(["access", "connected", "--vault", vault]) == 0
+    assert main(["access", "--vault", vault]) == 0
+    assert capsys.readouterr().out.count("connected: only Kognita connects") == 2
+    assert main(["serve", "--config", config, "--agent", "helper"]) == 1
+    assert "not open" in capsys.readouterr().err
+    assert main(["access", "open", "--vault", vault]) == 0
+    start = lambda: subprocess.Popen([sys.executable, "-m", "kognos", "serve", "--config", config, "--agent", "helper"], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    message = lambda i: json.dumps({"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "remember", "arguments": {"title": "Same", "text": f"Note {i % 3}."}}}).encode() + b"\n"
+    running = [start() for _ in range(3)]
+    for process in running:
+        process.stdin.write(b"".join(message(i) for i in range(6)))
+        process.stdin.close()
+    for process in running:
+        answers = [json.loads(line) for line in process.stdout.read().splitlines()]
+        assert process.wait(20) == 0 and len(answers) == 6 and not any(a["result"]["isError"] for a in answers), answers
+    assert len(list((home / "vault" / "direct").rglob("*.md"))) == 3
