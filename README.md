@@ -50,7 +50,7 @@ kognos serve --config kognos.json --http 8765      # http://127.0.0.1:8765/mcp
 - **Agents see drafts** within their access, including drafts by people and by other agents.
 - **Open or connected, never both.** A vault is connected unless its owner opens it. An open vault refuses calls through Kognita's connection, and a connected one refuses direct calls. After `kognos access connected --vault ./vault`, notes that agents stored stay drafts.
 
-`propose` is not offered here, because nobody would decide on the proposal. Search matches words; there are no limits yet on how much an agent may store. An answer holds at most 100 results and 100 links.
+`propose` is not offered here, because nobody would decide on the proposal. Search matches words; there are no limits yet on how much an agent may store. An answer holds at most 100 passages or matching lines, 100 links with no more than three between two notes, and 4 MB.
 
 See [the plan](docs/PLAN.md) for the architecture and roadmap. The JavaScript scaffold remains available separately. MIT licensed; see [LICENSE](LICENSE).
 

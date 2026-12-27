@@ -281,6 +281,10 @@ def test_what_is_stored_as_new_can_be_found(home, server):
     path = home / "vault" / f"{again['note_id']}.md"
     path.write_text(path.read_text().replace('"draft"', '"withdrawn"'))
     assert "withdrawn or ended" in call(server, "helper", "remember", title="Lead", text="Lead is light.")
+    path.write_text(path.read_text().replace('"withdrawn"', '"in_review"'))
+    assert call(server, "helper", "remember", title="Lead", text="Lead is light.")["stored"] == "already"
+    path.write_text(path.read_text().replace("written_by:", "recorded_until: 2020-01-01\nwritten_by:"))
+    assert "withdrawn or ended" in call(server, "helper", "remember", title="Lead", text="Lead is light.")
     long = call(server, "helper", "remember", title="\U00020000" * 60, text="Rare.")
     assert long["stored"] == "new"
 
@@ -290,7 +294,12 @@ def test_answers_stay_small(home, server):
     pack = lambda: call(server, "helper", "get_context_pack", purpose="copper", entity="guide", direction="in", limit=1)
     assert len(pack()["graph_paths"]) == 1
     call(server, "helper", "remember", title="Sections", text="".join(f"# s{i}\n[[guide]]\n" for i in range(500)))
+    assert len(pack()["graph_paths"]) == 4  # One note cannot push the others out.
+    for i in range(110):
+        (home / "vault" / f"z{i}.md").write_text((home / "vault" / "guide.md").read_text() + "[[guide]]\n")
     assert len(pack()["graph_paths"]) == 100 == pack()["graph_paths_limit"]
+    lines = call(server, "helper", "get_passage", ref="*", mode="grep", query=".")
+    assert len(lines["matches"]) == 100 and lines["more"] is True
     assert call(server, "helper", "get_context_pack", purpose="copper", limit=101) == "Invalid limit"
 
 
@@ -341,3 +350,14 @@ def test_slow_clients_do_not_block_others(server, monkeypatch):
         for link in slow + [drip]:
             link.close()
         http_.shutdown()
+
+
+def test_a_large_answer_is_refused_alone_or_in_a_batch(home, server):
+    for i in range(12):
+        call(server, "helper", "remember", title=f"Big {i}", text="copper " + "\x01" * 60000)
+    agent = server.config.agents["helper"]
+    ask = lambda i, limit: {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "get_context_pack", "arguments": {"purpose": "copper", "limit": limit}}}
+    assert "too large" in call(server, "helper", "get_context_pack", purpose="copper", limit=100)
+    answers = server.handle(agent, [ask(i, 2) for i in range(8)])
+    assert not answers[0]["result"]["isError"] and answers[-1]["result"]["isError"]
+    assert len(json.dumps(answers)) < 5 * kognos.server.MAX_ANSWER

@@ -34,6 +34,7 @@ MAX_MESSAGE = 1024 * 1024
 MAX_BATCH = 20
 MAX_TEXT = 64 * 1024
 MAX_RESULTS = 100
+MAX_ANSWER = 4 * 1024 * 1024
 MIN_TOKEN = 16
 MAX_CONNECTIONS = 64
 REQUEST_SECONDS = 15
@@ -186,7 +187,7 @@ class DirectServer:
             row = index.conn.execute("SELECT value FROM metadata WHERE key='hash_dimensions'").fetchone()
             if row:
                 index.embedding_provider = HashEmbeddingProvider(int(row[0]))
-            index.max_paths = MAX_RESULTS
+            index.max_results = MAX_RESULTS
             index.sync_vault(self.config.vault)  # People edit the vault too, so every call reads its current state.
         except BaseException:
             index.close()
@@ -268,7 +269,7 @@ class DirectServer:
                     break
             else:
                 raise ValueError("This note was stored and ended too many times")
-            if existing and (existing["approval_status"] not in ("draft", "approved") or existing["valid_to"] and _instant(existing["valid_to"]) <= datetime.now(timezone.utc)):
+            if existing and (existing["approval_status"] == "withdrawn" or any(existing[key] and _instant(existing[key]) <= datetime.now(timezone.utc) for key in ("valid_to", "recorded_until"))):
                 raise ValueError("A person has withdrawn or ended this note")
             old = None
             if replaces is not None:
@@ -313,11 +314,12 @@ class DirectServer:
         if isinstance(message, list):
             if not 0 < len(message) <= MAX_BATCH:
                 return _error(None, -32600, "Invalid batch")
-            answers = [answer for item in message if (answer := self._one(agent, item)) is not None]
+            room = [MAX_ANSWER]  # One batch gets no more than one call would.
+            answers = [answer for item in message if (answer := self._one(agent, item, room)) is not None]
             return answers or None
-        return self._one(agent, message)
+        return self._one(agent, message, [MAX_ANSWER])
 
-    def _one(self, agent, message):
+    def _one(self, agent, message, room):
         if not isinstance(message, dict) or message.get("jsonrpc") != "2.0":
             return _error(None, -32600, "Invalid request")
         method, params, request_id = message.get("method"), message.get("params", {}), message.get("id")
@@ -340,15 +342,19 @@ class DirectServer:
                 return _error(request_id, -32602, "Invalid parameters")
             if params["name"] != "propose" and all(tool["name"] != params["name"] for tool in TOOLS):
                 return _error(request_id, -32602, "Unknown tool")
-            result = self._result(agent, params["name"], params.get("arguments", {}))
+            result = self._result(agent, params["name"], params.get("arguments", {}), room)
         else:
             return _error(request_id, -32601, "Unknown method")
         return {"jsonrpc": "2.0", "id": request_id, "result": result}
 
-    def _result(self, agent, name, arguments):
+    def _result(self, agent, name, arguments, room):
         try:
             value = self.call(agent, name, arguments)
-            return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, allow_nan=False)}], "structuredContent": value, "isError": False}
+            size = len(json.dumps(value, allow_nan=False))
+            if size > room[0]:
+                raise ValueError("The answer is too large. Ask for fewer results, or for one section with note_id#section")
+            room[0] -= size
+            return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "structuredContent": value, "isError": False}
         except (KognosError, ValueError) as exc:
             reason = "Invalid text" if isinstance(exc, UnicodeError) else str(exc)
         except (OSError, sqlite3.Error, TypeError, LookupError, OverflowError, RecursionError, MemoryError):

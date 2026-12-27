@@ -264,12 +264,15 @@ class FirmBrainService:
             raise ValueError("Invalid grep expression") from exc
         selected = [r for r in records if note_ref == "*" or r["note_id"] == note_ref or r["note_id"].startswith(note_ref.rstrip("/") + "/") or r["collection"] == note_ref]
         if not selected and note_ref != "*": raise NotFoundError("Passage unavailable")
-        matches = []
+        matches: list[dict] = []
+        most = getattr(self.index, "max_results", None)
         for r in selected:
             for s in self._sections(r["note_id"], caller):
                 if anchor and s["anchor"] != anchor: continue
                 for number, line in enumerate(s["body"].splitlines(), 1):
-                    if pattern.search(line): matches.append({"note_id": r["note_id"], "path": r["path"], "anchor": s["anchor"], "classification": s["classification"], "line": number, "text": line, "content_hash": r["content_hash"]})
+                    if not pattern.search(line): continue
+                    if most is not None and len(matches) >= most: return {"matches": matches, "more": True}
+                    matches.append({"note_id": r["note_id"], "path": r["path"], "anchor": s["anchor"], "classification": s["classification"], "line": number, "text": line, "content_hash": r["content_hash"]})
         return {"matches": matches}
 
     def _legacy_signals_since(self, caller: CallerContext, cursor: str | None = None, *, limit: int = 50) -> dict:
