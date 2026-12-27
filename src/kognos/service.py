@@ -302,6 +302,7 @@ class FirmBrainService:
         return {"signals": page, "cursor": next_cursor}
 
     def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
+        self.check_access()
         return self.index.emit_signal(caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     @staticmethod

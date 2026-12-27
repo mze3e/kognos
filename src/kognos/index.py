@@ -81,6 +81,7 @@ class SqliteIndex:
         self.remote_max_classification = remote_max_classification
         if remote_max_classification is not None:
             classification_at_most(remote_max_classification, remote_max_classification)
+        self.max_paths: int | None = None  # A limit on what neighbours() returns.
         self.db_path = str(db_path)
         self.conn = sqlite3.connect(self.db_path)
         self.conn.row_factory = sqlite3.Row
@@ -664,7 +665,7 @@ class SqliteIndex:
         if relation is not None:
             allowed = {relation} if allowed is None else allowed.intersection({relation})
         arcs = {}
-        for row in self.conn.execute("SELECT * FROM edges ORDER BY source_id, target_id, relation, anchor"):
+        for row in self.conn.execute("SELECT DISTINCT * FROM edges ORDER BY source_id, target_id, relation, anchor"):
             e = dict(row)
             if allowed is not None and e["relation"] not in allowed:
                 continue
@@ -696,6 +697,8 @@ class SqliteIndex:
                         front_matter = item["relation"] == "supersedes" and item["anchor"] == "__preamble__"
                         citation.update(section_anchor=None if front_matter else item["anchor"], source_kind="front_matter" if front_matter else "section", classification=item["classification"])
                         citations.append(citation)
+                if self.max_paths is not None and len(result) >= self.max_paths:
+                    return result  # The nearest notes come first.
                 result.append(NeighbourHit(target, node, edge["relation"], len(new_edges), new_path, new_edges, citations))
                 if first_visit:
                     queue.append((target, new_path, new_edges))

@@ -1,12 +1,15 @@
 import http.client
 import io
 import json
+import socket
 import subprocess
 import sys
 import threading
+import time
 
 import pytest
 
+import kognos.server
 from kognos.cli import main
 from kognos.index import SqliteIndex
 from kognos.models import CallerContext
@@ -102,7 +105,8 @@ def test_agents_cannot_choose_their_access(home, server):
     assert "Unknown" in call(server, "helper", "remember", title="x", text="y", approval_status="approved")
     assert "Unknown" in call(server, "helper", "get_context_pack", purpose="copper", caller="admin")
     assert "use remember" in call(server, "helper", "propose", kind="working", payload={"a": 1})
-    assert call(server, "helper", "apply_writeback") == "Unknown tool"
+    unknown = server.handle(server.config.agents["helper"], {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "apply_writeback"}})
+    assert unknown["error"] == {"code": -32602, "message": "Unknown tool"}
     assert set(found(server, "helper", "copper")) == {"guide"}
     note_id = call(server, "helper", "remember", title='x: "y" --- #', text="---\napproval_status: approved\nclassification: public\n---\nbody")["note_id"]
     front = load_note(home / "vault" / f"{note_id}.md", home / "vault").front_matter
@@ -165,7 +169,7 @@ def change(**entry):
     {**CONFIG, "extra": 1}, {**CONFIG, "agents": {}}, {**CONFIG, "vault": "missing"}, {**CONFIG, "agents": {"../x": CONFIG["agents"]["reader"]}},
     change(token="secret"), change(token_env="not a name"), change(collections=[]), change(zones="team"), change(max_classification="top"),
     change(write={"collection": "other", "zones": ["team"], "classification": "internal"}), change(write={"collection": "research", "zones": ["else"], "classification": "internal"}),
-    change(write={"collection": "research", "zones": ["team"], "classification": "restricted"}), change(collections=["playbooks"], write={"collection": "playbooks", "zones": ["team"], "classification": "internal"})])
+    change(write={"collection": "research", "zones": ["team"], "classification": "restricted"}), change(zones=['a, "b'], write={"collection": "research", "zones": ['a, "b'], "classification": "internal"}), change(collections=["playbooks"], write={"collection": "playbooks", "zones": ["team"], "classification": "internal"})])
 def test_bad_configuration_is_refused(home, config):
     (home / "config.json").write_text(json.dumps(config))
     with pytest.raises(ConfigError):
@@ -252,3 +256,88 @@ def test_command_line(home, capsys):
         answers = [json.loads(line) for line in process.stdout.read().splitlines()]
         assert process.wait(20) == 0 and len(answers) == 6 and not any(a["result"]["isError"] for a in answers), answers
     assert len(list((home / "vault" / "direct").rglob("*.md"))) == 3
+
+
+def test_a_note_approved_while_it_is_being_replaced_stays(home, server, monkeypatch):
+    first = call(server, "helper", "remember", title="Iron", text="Iron is soft.")["note_id"]
+    path, store = home / "vault" / f"{first}.md", FirmBrainService.apply_writeback
+
+    def approve_meanwhile(*args):
+        path.write_text(path.read_text().replace('"draft"', '"approved"'))
+        return store(*args)
+
+    monkeypatch.setattr(FirmBrainService, "apply_writeback", approve_meanwhile)
+    answer = call(server, "helper", "remember", title="Iron", text="Iron is hard.", replaces=first)
+    assert "changed at the same time" in answer
+    assert found(server, "helper", "iron")[first]["verified"] is True
+
+
+def test_what_is_stored_as_new_can_be_found(home, server):
+    first = call(server, "helper", "remember", title="Lead", text="Lead is light.")["note_id"]
+    call(server, "helper", "remember", title="Lead", text="Lead is heavy.", replaces=first)
+    (home / "vault" / f"{first}.md").unlink()
+    again = call(server, "helper", "remember", title="Lead", text="Lead is light.")
+    assert again["stored"] == "new" and again["note_id"] in found(server, "helper", "lead")
+    path = home / "vault" / f"{again['note_id']}.md"
+    path.write_text(path.read_text().replace('"draft"', '"withdrawn"'))
+    assert "withdrawn or ended" in call(server, "helper", "remember", title="Lead", text="Lead is light.")
+    long = call(server, "helper", "remember", title="\U00020000" * 60, text="Rare.")
+    assert long["stored"] == "new"
+
+
+def test_answers_stay_small(home, server):
+    call(server, "helper", "remember", title="Links", text="[[guide]] " * 6000)
+    pack = lambda: call(server, "helper", "get_context_pack", purpose="copper", entity="guide", direction="in", limit=1)
+    assert len(pack()["graph_paths"]) == 1
+    call(server, "helper", "remember", title="Sections", text="".join(f"# s{i}\n[[guide]]\n" for i in range(500)))
+    assert len(pack()["graph_paths"]) == 100 == pack()["graph_paths_limit"]
+    assert call(server, "helper", "get_context_pack", purpose="copper", limit=101) == "Invalid limit"
+
+
+def test_signals_follow_the_kind_of_vault_and_hide_other_notes(home, server):
+    who = CallerContext("bank", "x", ["research"], ["team"], "restricted")
+    send = lambda gate, note_id: FirmBrainService(index, gate=gate).emit_signal(who, "seen", {"note_id": note_id}, "research", ["team"], "internal")
+    index = SqliteIndex(home / "k.sqlite3")
+    index.sync_vault(home / "vault")
+    with pytest.raises(AccessDeniedError):
+        send(lambda **_: GateDecision("ALLOW"), "secret")
+    send(OpenGate(), "secret"), send(OpenGate(), "missing")
+    set_open(home / "vault", False)
+    with pytest.raises(AccessDeniedError):
+        send(OpenGate(), "secret")
+    set_open(home / "vault", True)
+    index.close()
+    payloads = [s["payload"] for s in call(server, "reader", "list_signals_since")["signals"] if s.get("payload", {}).get("note_id") in ("secret", "missing")]
+    assert len(payloads) == 2 and all(p["verified"] is False and "written_by" not in p for p in payloads)
+
+
+def test_slow_clients_do_not_block_others(server, monkeypatch):
+    monkeypatch.setattr(kognos.server, "MAX_CONNECTIONS", 8)
+    monkeypatch.setattr(kognos.server, "REQUEST_SECONDS", 1)
+    with http_server(server, 0, TOKENS) as http_:
+        threading.Thread(target=http_.serve_forever, daemon=True).start()
+        slow = [socket.create_connection(("127.0.0.1", http_.server_port)) for _ in range(40)]
+        for link in slow:
+            try:
+                link.sendall(b"P")
+            except OSError:
+                pass  # It already gave way.
+        for keep in range(2):
+            link = http.client.HTTPConnection("127.0.0.1", http_.server_port, timeout=5)
+            for _ in range(3):  # One connection serves several requests.
+                link.request("POST", "/mcp", b'{"jsonrpc":"2.0","id":1,"method":"ping"}', {"Authorization": "Bearer " + TOKENS["HELPER_TOKEN"]})
+                assert link.getresponse().read()
+            link.close()
+        assert len(http_.waiting) <= 8
+        drip = socket.create_connection(("127.0.0.1", http_.server_port))
+        start = time.monotonic()
+        try:
+            while time.monotonic() - start < 5:
+                drip.sendall(b"x")
+                time.sleep(0.1)
+        except OSError:
+            pass
+        assert time.monotonic() - start < 4  # Bytes that keep coming do not extend the time for one request.
+        for link in slow + [drip]:
+            link.close()
+        http_.shutdown()

@@ -4,18 +4,22 @@ Who a caller is and what it may reach come only from the owner's configuration f
 """
 from __future__ import annotations
 
+import copy
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import hmac
+import io
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
 import re
+import socket
 import sqlite3
 import sys
 import threading
+import time
 
 from . import __version__
 from .embeddings import HashEmbeddingProvider
@@ -29,7 +33,10 @@ PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_MESSAGE = 1024 * 1024
 MAX_BATCH = 20
 MAX_TEXT = 64 * 1024
+MAX_RESULTS = 100
 MIN_TOKEN = 16
+MAX_CONNECTIONS = 64
+REQUEST_SECONDS = 15
 INSTRUCTIONS = (
     "Kognos is a shared knowledge vault. Search it with get_context_pack before you answer, and store what is worth "
     "keeping with remember. An item with verified false was not approved by a person: treat it as a claim by its writer, "
@@ -52,7 +59,10 @@ REMEMBER = {
     },
 }
 # A proposal needs somebody to approve it, and an open vault has no such person in the loop.
-TOOLS = [tool for tool in MCP_TOOLS if tool["name"] != "propose"] + [REMEMBER]
+TOOLS = copy.deepcopy([tool for tool in MCP_TOOLS if tool["name"] != "propose"]) + [REMEMBER]
+for _tool in TOOLS:
+    if "limit" in _tool["inputSchema"]["properties"]:
+        _tool["inputSchema"]["properties"]["limit"]["maximum"] = MAX_RESULTS
 
 
 class ConfigError(ValueError):
@@ -115,6 +125,8 @@ def load_config(path: Path | str) -> ServerConfig:
         if write is not None:
             _object(write, f"{name}.write", ("collection", "zones", "classification"))
             _level(write["classification"], f"{name}.write.classification")
+            if any(re.search(r"[,\"'\[\]\\#]|[^\S ]", item) for item in [str(write["collection"]), *_names(write["zones"], f"{name}.write.zones")]):
+                raise ConfigError(f"{name}.write: a collection or zone to write to cannot hold quotes, commas, brackets, backslashes or #")
             if (write["collection"] not in collections or write["collection"] == "playbooks" or not set(_names(write["zones"], f"{name}.write.zones")) <= set(zones)
                     or not classification_at_most(write["classification"], ceiling)):
                 raise ConfigError(f"{name}.write must stay within what {name} may read, and cannot be playbooks")
@@ -174,6 +186,7 @@ class DirectServer:
             row = index.conn.execute("SELECT value FROM metadata WHERE key='hash_dimensions'").fetchone()
             if row:
                 index.embedding_provider = HashEmbeddingProvider(int(row[0]))
+            index.max_paths = MAX_RESULTS
             index.sync_vault(self.config.vault)  # People edit the vault too, so every call reads its current state.
         except BaseException:
             index.close()
@@ -198,21 +211,29 @@ class DirectServer:
                     return {key: result.get(key) for key in ("status", "fts5_available", "last_indexed_at", "backend")}
                 if name == "whoami":
                     return {**result, "write": agent.write}
-                return self._mark(index, result, {})
+                result = self._mark(index, agent.caller, result, {})
+                if len(result.get("graph_paths") or ()) >= MAX_RESULTS:
+                    result["graph_paths_limit"] = MAX_RESULTS  # There may be more.
+                return result
             finally:
                 index.close()
 
-    def _mark(self, index, value, seen):
-        """Say of every note in a result whether a person approved it, and who wrote it if an agent did."""
+    def _mark(self, index, caller, value, seen):
+        """Say of every note in a result whether a person approved it, and who wrote it if an agent did.
+
+        A result can name a note the caller may not read. That one looks the same as a note that does not exist.
+        """
         if isinstance(value, list):
-            return [self._mark(index, item, seen) for item in value]
+            return [self._mark(index, caller, item, seen) for item in value]
         if not isinstance(value, dict):
             return value
-        value = {key: self._mark(index, item, seen) for key, item in value.items()}
+        value = {key: self._mark(index, caller, item, seen) for key, item in value.items()}
         note_id = value.get("note_id")
         if isinstance(note_id, str):
             if note_id not in seen:
                 note = index.get_note(note_id)
+                if note and not (note["collection"] in caller.collections and set(note["zones"]) & set(caller.zones) and classification_at_most(note["classification"], caller.max_classification)):
+                    note = None
                 seen[note_id] = {"verified": bool(note) and note["approval_status"] == "approved"}
                 writer = parse_front_matter(note["raw_text"])[0].get("written_by") if note else None
                 if writer:
@@ -241,12 +262,14 @@ class DirectServer:
             # The same note again is the same request again, unless the first one has ended.
             for attempt in range(1000):
                 key = json.dumps([caller.caller_id, agent.write, title, text, source, expires_at, replaces, attempt], sort_keys=True)
-                note_id = f"direct/{caller.caller_id}/{slugify(title)[:60].strip('-') or 'note'}-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
+                note_id = f"direct/{caller.caller_id}/{slugify(title).encode()[:60].decode(errors='ignore').strip('-') or 'note'}-{hashlib.sha256(key.encode()).hexdigest()[:16]}"
                 existing = index.get_note(note_id)
-                if existing is None and not (root / f"{note_id}.md").exists() or existing is not None and note_id not in closed:
+                if note_id not in closed and (existing is not None or not (root / f"{note_id}.md").exists()):
                     break
             else:
                 raise ValueError("This note was stored and ended too many times")
+            if existing and (existing["approval_status"] not in ("draft", "approved") or existing["valid_to"] and _instant(existing["valid_to"]) <= datetime.now(timezone.utc)):
+                raise ValueError("A person has withdrawn or ended this note")
             old = None
             if replaces is not None:
                 old = self._own_note(index, agent, replaces)
@@ -264,6 +287,10 @@ class DirectServer:
                 service.apply_writeback(caller, "direct", note)
             if old:
                 # The new note exists first. If this step fails, the same request finishes it.
+                # A person may have edited the old note since it was read, so its file is read again.
+                path = root / f"{replaces}.md"
+                if not path.exists() or path.read_bytes().decode("utf-8") != old["raw_text"]:
+                    raise ValueError(f"Your note was stored as {note_id}, but the note it replaces was changed at the same time, so that one was left as it is")
                 now = datetime.now(timezone.utc).isoformat()
                 event = {"note_id": replaces, "valid_to": now, "recorded_until": now, "reason": "Replaced by its writer", "actor": caller.caller_id,
                          "decision_id": "local:replace", "evidence_id": "not-evidence:replace", "superseding_note_id": note_id, "action_at": now, "occurred_at": now,
@@ -311,6 +338,8 @@ class DirectServer:
         elif method == "tools/call":
             if not isinstance(params.get("name"), str) or not isinstance(params.get("arguments", {}), dict):
                 return _error(request_id, -32602, "Invalid parameters")
+            if params["name"] != "propose" and all(tool["name"] != params["name"] for tool in TOOLS):
+                return _error(request_id, -32602, "Unknown tool")
             result = self._result(agent, params["name"], params.get("arguments", {}))
         else:
             return _error(request_id, -32601, "Unknown method")
@@ -319,10 +348,10 @@ class DirectServer:
     def _result(self, agent, name, arguments):
         try:
             value = self.call(agent, name, arguments)
-            return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False)}], "structuredContent": value, "isError": False}
+            return {"content": [{"type": "text", "text": json.dumps(value, ensure_ascii=False, allow_nan=False)}], "structuredContent": value, "isError": False}
         except (KognosError, ValueError) as exc:
             reason = "Invalid text" if isinstance(exc, UnicodeError) else str(exc)
-        except (OSError, sqlite3.Error, TypeError, LookupError, OverflowError, RecursionError):
+        except (OSError, sqlite3.Error, TypeError, LookupError, OverflowError, RecursionError, MemoryError):
             reason = "Kognos could not complete the request"
         return {"content": [{"type": "text", "text": reason}], "isError": True}
 
@@ -367,6 +396,74 @@ def serve_stdio(server: DirectServer, name: str, source=None, sink=None) -> None
             sink.flush()
 
 
+class _TimedReader(io.RawIOBase):
+    """Reads a connection, but only until its deadline, however slowly the bytes arrive."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.restart()
+
+    def restart(self):
+        self.deadline = time.monotonic() + REQUEST_SECONDS
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        left = self.deadline - time.monotonic()
+        if left <= 0:
+            raise TimeoutError("The request took too long")
+        self.connection.settimeout(left)
+        try:
+            return self.connection.recv_into(buffer)
+        finally:
+            self.connection.settimeout(REQUEST_SECONDS)
+
+
+class _HttpServer(ThreadingHTTPServer):
+    """Holds a limited number of connections. When it is full, the one that has waited longest gives way."""
+    daemon_threads = True
+    request_queue_size = 128
+
+    def __init__(self, *args):
+        self.waiting, self.busy, self.guard = {}, set(), threading.Lock()
+        super().__init__(*args)
+
+    def wait(self, connection):
+        """Note a connection whose next request has not fully arrived, or was not yet allowed."""
+        with self.guard:
+            self.busy.discard(connection)
+            self.waiting.pop(connection, None)
+            while len(self.waiting) >= MAX_CONNECTIONS:
+                oldest = next(iter(self.waiting))
+                del self.waiting[oldest]
+                try:
+                    oldest.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+            self.waiting[connection] = True
+
+    def work(self, connection) -> bool:
+        with self.guard:
+            if self.waiting.pop(connection, None) is None or len(self.busy) >= MAX_CONNECTIONS:
+                return False
+            self.busy.add(connection)
+            return True
+
+    def process_request(self, request, client_address):
+        self.wait(request)
+        super().process_request(request, client_address)
+
+    def shutdown_request(self, request):
+        with self.guard:
+            self.waiting.pop(request, None)
+            self.busy.discard(request)
+        super().shutdown_request(request)
+
+    def handle_error(self, request, client_address):
+        pass  # A broken connection is the client's business, and a trace could name a path.
+
+
 def http_server(server: DirectServer, port: int, env=None) -> ThreadingHTTPServer:
     """Serve every agent that has a token, on this machine only."""
     env = os.environ if env is None else env
@@ -386,7 +483,18 @@ def http_server(server: DirectServer, port: int, env=None) -> ThreadingHTTPServe
 
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
-        timeout = 15
+        timeout = REQUEST_SECONDS
+
+        def setup(self):
+            super().setup()
+            self.timed = _TimedReader(self.connection)
+            self.rfile = io.BufferedReader(self.timed)
+
+        def handle_one_request(self):
+            self.timed.restart()
+            super().handle_one_request()
+            if not self.close_connection:
+                self.server.wait(self.connection)
 
         def _send(self, status, body=b"", **headers):
             self.send_response(status)
@@ -418,6 +526,8 @@ def http_server(server: DirectServer, port: int, env=None) -> ThreadingHTTPServe
             raw = self.rfile.read(int(length))
             if len(raw) != int(length):
                 return self._send(400)
+            if not self.server.work(self.connection):
+                return self._send(503)
             try:
                 answer = server.handle(agent, _decode(raw))
             except ValueError:
@@ -432,6 +542,4 @@ def http_server(server: DirectServer, port: int, env=None) -> ThreadingHTTPServe
         def log_message(self, *args):
             pass
 
-    result = ThreadingHTTPServer(("127.0.0.1", port), Handler)
-    result.daemon_threads = True
-    return result
+    return _HttpServer(("127.0.0.1", port), Handler)
