@@ -117,7 +117,7 @@ def test_agents_cannot_choose_their_access(home, server):
 
 
 @pytest.mark.parametrize("arguments", [{"title": "a\nb", "text": "x"}, {"title": " ", "text": "x"}, {"title": "a", "text": " "}, {"title": "a" * 201, "text": "x"},
-                                       {"title": "a", "text": "x" * 70000}, {"title": "a", "text": "x\0"}, {"title": "a", "text": "\ud800"}, {"title": "a"}, {"title": 1, "text": "x"},
+                                       {"title": "a", "text": "x" * 70000}, {"title": "a", "text": "x\0"}, {"title": "a", "text": "x\x01"}, {"title": "a", "text": "# " + "x" * 1000}, {"title": "a", "text": "\ud800"}, {"title": "a"}, {"title": 1, "text": "x"},
                                        {"title": "a", "text": "x", "expires_at": "2020-01-01"}, {"title": "a", "text": "x", "expires_at": "soon"}, {"title": "a", "text": "x", "source": "a\u2028b"}])
 def test_bad_notes_are_refused(home, server, arguments):
     assert isinstance(call(server, "helper", "remember", **arguments), str)
@@ -354,7 +354,7 @@ def test_slow_clients_do_not_block_others(server, monkeypatch):
 
 def test_a_large_answer_is_refused_alone_or_in_a_batch(home, server):
     for i in range(12):
-        call(server, "helper", "remember", title=f"Big {i}", text="copper " + "\x01" * 60000)
+        call(server, "helper", "remember", title=f"Big {i}", text="copper " + "\u00e9" * 30000)
     agent = server.config.agents["helper"]
     ask = lambda i, limit: {"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "get_context_pack", "arguments": {"purpose": "copper", "limit": limit}}}
     assert "too large" in call(server, "helper", "get_context_pack", purpose="copper", limit=100)
