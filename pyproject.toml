@@ -36,6 +36,7 @@ classifiers = [
 dependencies = []
 
 [project.optional-dependencies]
+docling = ["docling-slim[format-docx,format-html,format-markdown]==2.140.0"]
 openai = ["openai>=1"]
 local-embeddings = ["sentence-transformers>=3"]
 postgres = ["psycopg[binary]>=3.1", "pgvector>=0.3"]

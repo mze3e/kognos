@@ -125,3 +125,21 @@ Install `kognos[neo4j]` for the Neo4j adapter and construct `Neo4jIndexBackend` 
 ## Approvals
 
 Kognita HUMAN_APPROVAL is a hold, not permission to execute. A trusted gate must verify a non-empty approval ID, approved status, any supplied expiry, and the exact canonical payload hash before Kognos accepts it. Pending, marked, rejected, expired, missing, and mismatched approvals are denied. ALLOW decisions require decision and evidence IDs.
+
+## Importing document sections for review
+
+Install the optional parser with `pip install 'kognos[docling]'`. Run
+`kognos parse-document report.docx --document Handbook` or
+`kognos parse-document report.html` to print a JSON list of passages.
+The Python entry point is `kognos.documents.parse_document(path)`.
+Markdown input shares the same parser.
+
+Each section keeps its heading path and source character range. For HTML
+the range refers to the original UTF-8 text. For Word it refers to the
+paragraph text returned by `kognos.documents.source_text(path)`. A failed
+conversion or a passage without a source location stops the import.
+
+The command prints the document contents. Use trusted local files and
+keep output within the document's access boundary. Review, classification
+and authorization are still required before storage. The parser cannot
+publish to a vault, change approvals or write to the search index.
