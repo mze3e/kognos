@@ -2,6 +2,7 @@ import http.client
 import io
 import json
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -16,7 +17,7 @@ from kognos.models import CallerContext
 from kognos.server import MAX_MESSAGE, ConfigError, DirectServer, http_server, load_config, serve_stdio
 from kognos.service import AccessDeniedError, FirmBrainService, dispatch_mcp_tool
 from kognos.vault import load_note
-from kognos.writeback import GateDecision, OpenGate, set_open
+from kognos.writeback import GateDecision, OpenGate, direct_lock, set_open
 
 TOKENS = {"HELPER_TOKEN": "helper-token-0123456789", "READER_TOKEN": "reader-token-0123456789"}
 CONFIG = {"vault": "vault", "db": "k.sqlite3", "agents": {
@@ -98,6 +99,50 @@ def test_interrupted_replacement_is_finished_by_the_same_request(home, server, m
     monkeypatch.undo()
     second = call(server, "helper", "remember", title="Lead", text="Lead two.", replaces=first)
     assert second["stored"] == "already" and set(found(server, "helper", "lead")) == {second["note_id"]}
+    # The signal says that the note was replaced, not only that it ended.
+    index = server._open_index()
+    assert [signal["event_type"] for signal in index.list_signals()] == ["superseded"]
+    index.close()
+
+
+def test_a_replacement_that_a_person_changed_does_not_close_the_old_note(home, server, monkeypatch):
+    first = call(server, "helper", "remember", title="Lead", text="Lead one.")["note_id"]
+    monkeypatch.setattr("kognos.server.write_end_record", lambda *a: (_ for _ in ()).throw(OSError("disk")))
+    call(server, "helper", "remember", title="Lead", text="Lead two.", replaces=first)
+    monkeypatch.undo()
+    second = next(path for path in (home / "vault" / "direct").rglob("*.md") if "Lead two." in path.read_text())
+    second.write_text(second.read_text().replace("Lead two.", "Lead three."))
+    assert "A person has changed" in call(server, "helper", "remember", title="Lead", text="Lead two.", replaces=first)
+    assert first in found(server, "helper", "lead")
+
+
+def test_an_answer_is_one_view_of_the_index(home, server, monkeypatch):
+    note = call(server, "helper", "remember", title="Tin", text="Tin is false.")["note_id"]
+    mark, tried = DirectServer._mark, []
+
+    def approve_meanwhile(self, *args):
+        if not tried:
+            other = sqlite3.connect(self.config.db, timeout=0)
+            try:
+                with other:
+                    other.execute("UPDATE notes SET approval_status='approved' WHERE note_id=?", (note,))
+                tried.append("saved")
+            except sqlite3.OperationalError:
+                tried.append("waits")
+            other.close()
+        return mark(self, *args)
+
+    monkeypatch.setattr(DirectServer, "_mark", approve_meanwhile)
+    assert found(server, "helper", "tin")[note]["verified"] is False and tried == ["waits"]
+
+
+def test_a_change_of_mode_waits_for_a_write_and_gives_up_in_time(home, server, monkeypatch):
+    monkeypatch.setattr("kognos.writeback.LOCK_SECONDS", 0.1)
+    with direct_lock(home / "vault"):
+        with pytest.raises(TimeoutError):
+            set_open(home / "vault", False)
+        assert call(server, "helper", "remember", title="Zinc", text="Zinc.") == "Kognos could not complete the request"
+    assert call(server, "helper", "remember", title="Zinc", text="Zinc.")["stored"] == "new"
 
 
 def test_agents_cannot_choose_their_access(home, server):
@@ -117,7 +162,7 @@ def test_agents_cannot_choose_their_access(home, server):
 
 
 @pytest.mark.parametrize("arguments", [{"title": "a\nb", "text": "x"}, {"title": " ", "text": "x"}, {"title": "a", "text": " "}, {"title": "a" * 201, "text": "x"},
-                                       {"title": "a", "text": "x" * 70000}, {"title": "a", "text": "x\0"}, {"title": "a", "text": "x\x01"}, {"title": "a", "text": "# " + "x" * 1000}, {"title": "a", "text": "\ud800"}, {"title": "a"}, {"title": 1, "text": "x"},
+                                       {"title": "a", "text": "x" * 70000}, {"title": "a", "text": "x\0"}, {"title": "a", "text": "x\x01"}, {"title": "a", "text": "# " + "x" * 1000}, {"title": "a", "text": "x\u2028# " + "x" * 1000}, {"title": "a", "text": "\ud800"}, {"title": "a"}, {"title": 1, "text": "x"},
                                        {"title": "a", "text": "x", "expires_at": "2020-01-01"}, {"title": "a", "text": "x", "expires_at": "soon"}, {"title": "a", "text": "x", "source": "a\u2028b"}])
 def test_bad_notes_are_refused(home, server, arguments):
     assert isinstance(call(server, "helper", "remember", **arguments), str)
@@ -227,6 +272,7 @@ def test_http(home, server):
         threads = [threading.Thread(target=lambda i=i: results.append(store(i))) for i in range(12)]
         for t in threads: t.start()
         for t in threads: t.join()
+        assert len(results) == len(threads)
         assert all(status == 200 and not body["result"]["isError"] for status, body in results)
         http_.shutdown()
     assert len(list((home / "vault" / "direct").rglob("*.md"))) == 7
@@ -361,3 +407,33 @@ def test_a_large_answer_is_refused_alone_or_in_a_batch(home, server):
     answers = server.handle(agent, [ask(i, 2) for i in range(8)])
     assert not answers[0]["result"]["isError"] and answers[-1]["result"]["isError"]
     assert len(json.dumps(answers)) < 5 * kognos.server.MAX_ANSWER
+
+
+def test_every_read_keeps_its_view(home, server):
+    index, caller = server._open_index(), server.config.agents["helper"].caller
+    arguments = {"purpose": "copper", "depth": 2, "entity": "guide", "key": "guide", "question_class": "copper", "ref": "guide", "cursor": 0}
+    reads = [tool for tool in kognos.server.TOOLS if tool["name"] != "remember"]
+    assert len(reads) > 5
+    for tool in reads:
+        index.conn.execute("BEGIN")
+        schema = tool["inputSchema"]
+        try:
+            dispatch_mcp_tool(FirmBrainService(index, gate=OpenGate()), caller, tool["name"], {key: arguments[key] for key in schema["properties"] if key in arguments})
+        except kognos.server.KognosError as exc:
+            print(tool["name"], exc)
+        assert index.conn.in_transaction, tool["name"]
+        index.conn.rollback()
+    index.close()
+
+
+def test_a_playbook_cannot_go_to_review_after_the_vault_is_opened(home):
+    set_open(home / "vault", False)
+    index = SqliteIndex(home / "p.sqlite3")
+    index.sync_vault(home / "vault")
+    writer = CallerContext("writer", "x", ("research",), ("team",), "internal", allow_drafts=True)
+    service = FirmBrainService(index, gate=lambda **_: GateDecision("ALLOW", "d", "e"))
+    service.create_playbook_draft(writer, "guide", "Guide", "Steps.", "1", "research", ["team"])
+    set_open(home / "vault", True)
+    with pytest.raises(AccessDeniedError):
+        service.submit_playbook_for_review(writer, "guide", "1")
+    index.close()

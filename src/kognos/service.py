@@ -710,6 +710,7 @@ class FirmBrainService:
     def _transition_playbook(self, caller, key, version, expected, target, *, approver=None, reason=""):
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
+        self.check_access()
         item = self._playbooks().get((key, version))
         if not item:
             try:

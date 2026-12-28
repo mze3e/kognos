@@ -108,7 +108,11 @@ class SqliteIndex:
         CREATE INDEX IF NOT EXISTS note_events_v2_key ON note_events_v2(note_id, field, timestamp, seq);
         CREATE TABLE IF NOT EXISTS proposals (proposal_id TEXT PRIMARY KEY, caller_id TEXT, kind TEXT, payload TEXT, created_at TEXT);
         """)
-        columns = {r[1] for r in self.conn.execute("PRAGMA table_info(edges)")}
+        read_columns = lambda: {r[1] for r in self.conn.execute("PRAGMA table_info(edges)")}
+        columns = read_columns()
+        if not {"classification", "anchor"} <= columns:
+            self.conn.execute("BEGIN IMMEDIATE")  # One opener adds the columns; others wait and find them.
+            columns = read_columns()
         if "classification" not in columns:
             self.conn.execute("ALTER TABLE edges ADD COLUMN classification TEXT")
             # Old edges have no trustworthy section classification.
@@ -194,7 +198,7 @@ class SqliteIndex:
                 self._index(replacement)
                 if self.embedding_provider and self.conn.execute("SELECT 1 FROM vectors LIMIT 1").fetchone():
                     self.conn.execute("INSERT OR REPLACE INTO metadata VALUES ('embedding_model',?)", (self._embedding_signature(),))
-            self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if replacement else "ended", json.dumps({"_kognos_signal": {k: event[k] for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}, "data": event})))
+            self.conn.execute("INSERT INTO signals (event_type,payload) VALUES (?,?)", ("superseded" if replacement or event.get("superseding_note_id") else "ended", json.dumps({"_kognos_signal": {k: event[k] for k in ("collection", "zones", "classification", "approval_status", "occurred_at")}, "data": event})))
 
     def get_closures(self, note_id):
         """The current closure and any it replaced; each still limits reads recorded after it."""

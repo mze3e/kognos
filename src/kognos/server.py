@@ -26,8 +26,8 @@ from .embeddings import HashEmbeddingProvider
 from .index import SqliteIndex
 from .models import CLASSIFICATIONS, CallerContext, classification_at_most
 from .service import MCP_TOOLS, AccessDeniedError, FirmBrainService, KognosError, dispatch_mcp_tool
-from .vault import _instant, dump_front_matter_value, file_lock, load_note, parse_front_matter, read_end_record_history, slugify, write_end_record
-from .writeback import OpenGate, is_open
+from .vault import _instant, dump_front_matter_value, load_note, parse_front_matter, read_end_record_history, slugify, write_end_record
+from .writeback import OpenGate, direct_lock, is_open
 
 PROTOCOL_VERSIONS = ("2025-11-25", "2025-06-18", "2025-03-26", "2024-11-05")
 MAX_MESSAGE = 1024 * 1024
@@ -207,6 +207,9 @@ class DirectServer:
                 service = FirmBrainService(index, gate=OpenGate())
                 if name == "remember":
                     return self._remember(service, agent, **arguments)
+                # One view of the index for the whole answer. Otherwise another process could change a note between
+                # the check of who may read it, its text and its approval.
+                index.conn.execute("BEGIN")
                 result = dispatch_mcp_tool(service, agent.caller, name, arguments)
                 if name == "health":
                     return {key: result.get(key) for key in ("status", "fts5_available", "last_indexed_at", "backend")}
@@ -253,14 +256,16 @@ class DirectServer:
         if not text or len(text.encode("utf-8")) > MAX_TEXT:
             raise ValueError("A note needs text of up to 64 KB")
         # Either would fill an answer, so that other agents' searches fail.
-        if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text) or any(line.lstrip().startswith("#") and len(line) > 1000 for line in text.split("\n")):
+        if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text) or any(line.lstrip().startswith("#") and len(line) > 1000 for line in text.splitlines()):
             raise ValueError("The text holds a control character, or a heading longer than 1000 characters")
         if expires_at is not None:
             expires_at = _instant(expires_at).isoformat()
             if _instant(expires_at) <= datetime.now(timezone.utc):
                 raise ValueError("expires_at must be in the future")
         # Held across processes, so that two copies of one request store one note.
-        with file_lock(root / ".kognos" / "locks" / hashlib.sha256(("direct\0" + caller.caller_id).encode()).hexdigest()):
+        with direct_lock(root):
+            if not is_open(root):
+                raise AccessDeniedError("This vault is no longer open to direct connections")
             index.sync_vault(root)
             closed = read_end_record_history(root)
             # The same note again is the same request again, unless the first one has ended.
@@ -281,6 +286,8 @@ class DirectServer:
                 if ended and not (existing and any(event.get("superseding_note_id") == note_id for event in ended)):
                     raise ValueError("That note has already been replaced")
                 old = None if ended else old
+            if old and existing and (existing["title"] != title or parse_front_matter(existing["raw_text"])[1].strip() != text or any(existing[key] != agent.write[key] for key in ("collection", "classification")) or set(existing["zones"]) != set(agent.write["zones"])):
+                raise ValueError(f"A person has changed {note_id} since it was stored, so the note it replaces was left as it is")
             if existing is None:
                 now = datetime.now(timezone.utc).isoformat()
                 fields = {"title": title, **{key: agent.write[key] for key in ("collection", "zones", "classification")}, "approval_status": "draft",

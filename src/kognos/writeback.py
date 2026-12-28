@@ -24,6 +24,9 @@ class KognitaGate(Protocol):
     def __call__(self, *, action: str, caller: Any, resource: str, tier: str, payload: dict) -> GateDecision | dict: ...
 
 
+LOCK_SECONDS = 10
+
+
 def open_marker(root) -> Path:
     return Path(root) / ".kognos" / "open"
 
@@ -33,13 +36,19 @@ def is_open(root) -> bool:
     return open_marker(root).is_file()
 
 
+def direct_lock(root):
+    """Held for a whole direct write and for a change of mode, so that no direct write lands after the change."""
+    from .vault import file_lock
+    return file_lock(Path(root).resolve() / ".kognos" / "locks" / "direct", timeout=LOCK_SECONDS)
+
+
 def set_open(root, value: bool) -> None:
     marker = open_marker(root)
-    if value:
-        marker.parent.mkdir(exist_ok=True)
-        marker.touch()
-    else:
-        marker.unlink(missing_ok=True)
+    with direct_lock(root):
+        if value:
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
 
 
 class OpenGate:
