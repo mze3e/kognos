@@ -2,10 +2,12 @@
 from __future__ import annotations
 
 from dataclasses import asdict, dataclass, is_dataclass
+from pathlib import Path
 from typing import Any, Protocol
 from datetime import datetime, timezone
 import hashlib
 import json
+import uuid
 
 
 @dataclass(frozen=True)
@@ -20,6 +22,45 @@ class GateDecision:
 
 class KognitaGate(Protocol):
     def __call__(self, *, action: str, caller: Any, resource: str, tier: str, payload: dict) -> GateDecision | dict: ...
+
+
+LOCK_SECONDS = 10
+
+
+def open_marker(root) -> Path:
+    return Path(root) / ".kognos" / "open"
+
+
+def is_open(root) -> bool:
+    """An open vault takes direct connections. Every other vault is only for Kognita."""
+    return open_marker(root).is_file()
+
+
+def direct_lock(root):
+    """Held for a whole direct write and for a change of mode, so that no direct write lands after the change."""
+    from .vault import file_lock
+    return file_lock(Path(root).resolve() / ".kognos" / "locks" / "direct", timeout=LOCK_SECONDS)
+
+
+def set_open(root, value: bool) -> None:
+    marker = open_marker(root)
+    with direct_lock(root):
+        if value:
+            marker.touch()
+        else:
+            marker.unlink(missing_ok=True)
+
+
+class OpenGate:
+    """Lets an agent add its own unverified note to an open vault, and nothing else.
+
+    It is not Kognita. Its references say that they are not evidence.
+    """
+
+    def __call__(self, *, action: str, caller: Any, resource: str, tier: str, payload: dict) -> GateDecision:
+        if action != "apply" or tier != "direct":
+            return GateDecision("DENY")
+        return GateDecision("ALLOW", f"local:{uuid.uuid4()}", f"not-evidence:{uuid.uuid4()}")
 
 
 def validate_tier(tier: str, payload: dict, submitted_by: str) -> None:
@@ -41,6 +82,9 @@ def validate_tier(tier: str, payload: dict, submitted_by: str) -> None:
     elif tier == "verified_fact":
         if not isinstance(payload.get("source_ref"), str) or not payload["source_ref"].strip():
             raise ValueError("Source reference required")
+    elif tier == "direct":
+        if payload.get("approval_status") != "draft" or payload.get("written_by") != submitted_by:
+            raise ValueError("A direct note must be an unverified note by its writer")
     else:
         raise ValueError("Invalid write-back tier")
 

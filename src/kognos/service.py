@@ -142,6 +142,14 @@ class FirmBrainService:
             raise AccessDeniedError("Collections and zones are required")
         return CatalogFilter(collections=caller.collections, zones=caller.zones, max_classification=caller.max_classification, allow_drafts=caller.allow_drafts, **kwargs)
 
+    def check_access(self) -> None:
+        """A vault is open to direct connections or connected to Kognita, never both."""
+        from .writeback import OpenGate, is_open
+        find_root = getattr(self.index, "get_vault_root", None)
+        root = find_root() if find_root else None
+        if bool(root and is_open(root)) != isinstance(self.gate, OpenGate):
+            raise AccessDeniedError("This vault is not set up for this kind of connection")
+
     def whoami(self, caller: CallerContext) -> dict:
         return asdict(caller)
 
@@ -256,12 +264,15 @@ class FirmBrainService:
             raise ValueError("Invalid grep expression") from exc
         selected = [r for r in records if note_ref == "*" or r["note_id"] == note_ref or r["note_id"].startswith(note_ref.rstrip("/") + "/") or r["collection"] == note_ref]
         if not selected and note_ref != "*": raise NotFoundError("Passage unavailable")
-        matches = []
+        matches: list[dict] = []
+        most = getattr(self.index, "max_results", None)
         for r in selected:
             for s in self._sections(r["note_id"], caller):
                 if anchor and s["anchor"] != anchor: continue
                 for number, line in enumerate(s["body"].splitlines(), 1):
-                    if pattern.search(line): matches.append({"note_id": r["note_id"], "path": r["path"], "anchor": s["anchor"], "classification": s["classification"], "line": number, "text": line, "content_hash": r["content_hash"]})
+                    if not pattern.search(line): continue
+                    if most is not None and len(matches) >= most: return {"matches": matches, "more": True}
+                    matches.append({"note_id": r["note_id"], "path": r["path"], "anchor": s["anchor"], "classification": s["classification"], "line": number, "text": line, "content_hash": r["content_hash"]})
         return {"matches": matches}
 
     def _legacy_signals_since(self, caller: CallerContext, cursor: str | None = None, *, limit: int = 50) -> dict:
@@ -294,6 +305,7 @@ class FirmBrainService:
         return {"signals": page, "cursor": next_cursor}
 
     def emit_signal(self, caller, event_type, payload, collection, zones, classification="internal", approval_status="approved", occurred_at=None):
+        self.check_access()
         return self.index.emit_signal(caller, event_type, payload, collection, zones, classification, approval_status, occurred_at)
 
     @staticmethod
@@ -673,6 +685,7 @@ class FirmBrainService:
         return {**item, "published_at": published_at}
 
     def _playbook_gate(self, caller, action, item):
+        self.check_access()
         decision = decide(self.gate, action=action, caller=caller, resource=item["key"], tier="institutional", payload=item)
         if decision["outcome"] != "ALLOW":
             raise PermissionError("Kognita gate must allow playbook action")
@@ -697,6 +710,7 @@ class FirmBrainService:
     def _transition_playbook(self, caller, key, version, expected, target, *, approver=None, reason=""):
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
+        self.check_access()
         item = self._playbooks().get((key, version))
         if not item:
             try:
@@ -884,6 +898,7 @@ class FirmBrainService:
     def propose(self, caller: CallerContext, kind: str, payload: dict) -> dict:
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
+        self.check_access()
         if kind not in ("working", "relationship", "institutional", "verified_fact") or not isinstance(payload, dict) or not payload:
             raise ValueError("Invalid proposal")
         validate_tier(kind, payload, caller.caller_id)
@@ -896,6 +911,10 @@ class FirmBrainService:
         """Apply a new note to the index after a fresh gate decision."""
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
+        self.check_access()
+        from .writeback import OpenGate
+        if (tier == "direct") != isinstance(self.gate, OpenGate):
+            raise AccessDeniedError("Direct notes are only for open vaults")
         from .vault import content_hash
         if note.content_hash != content_hash(note.raw_text):
             raise ValueError("Note content hash does not match content")
@@ -932,7 +951,7 @@ class FirmBrainService:
         audit_id = str(uuid.uuid4())
         self.index.record_proposal(audit_id, tier, {**payload, "_kognita_decision": decision}, caller.caller_id)
         from pathlib import Path
-        from .vault import load_note, content_hash
+        from .vault import load_note, content_hash, write_new_file
         if note.content_hash != content_hash(note.raw_text):
             raise ValueError("Note content hash does not match content")
         root_path = self.index.get_vault_root()
@@ -946,9 +965,8 @@ class FirmBrainService:
         created = False
         try:
             if not (resumed and path.exists()):
-                with path.open("x", encoding="utf-8") as stream:
-                    created = True
-                    stream.write(note.raw_text)
+                write_new_file(path, note.raw_text)
+                created = True
             persisted = load_note(path, root)
             if persisted.content_hash != note.content_hash:
                 raise ValueError("Existing notes cannot be overwritten")
@@ -986,6 +1004,7 @@ class FirmBrainService:
 
         if caller.propose_locked or self.propose_locked: raise ProposeLockedError("Proposals are locked")
         self._filter(caller)
+        self.check_access()
         payload = {"note_id": note_id, "valid_to": valid_to, "recorded_until": recorded_until,
                    "reason": reason, "supersedes_payload": supersedes_payload}
         decision = decide(self.gate, action="append_end_record", caller=caller, resource=note_id, tier="institutional", payload=payload)
@@ -1189,4 +1208,5 @@ for _tool in MCP_TOOLS:
 def dispatch_mcp_tool(service: FirmBrainService, caller: CallerContext, tool_name: str, arguments: dict) -> dict:
     if tool_name not in {tool["name"] for tool in MCP_TOOLS}: raise NotFoundError("Unknown tool")
     if not isinstance(arguments, dict): raise ValueError("Arguments must be an object")
+    service.check_access()
     return getattr(service, tool_name)(caller, **arguments)

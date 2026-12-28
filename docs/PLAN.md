@@ -1,6 +1,6 @@
 # Kognos plan
 
-Kognos is the Company Brain data plane inside the Kognita family, under a new ADR superseding ADR 0008. Kognibase is its canonical Git-versioned Markdown vault. Kognita is the deterministic runtime governance control plane, while Kontexa runs agents and acts. Every caller reaches Kognos through Kognita, the one way in. Importing Kognita never loads Kognos or graph or provider SDKs.
+Kognos is the Company Brain data plane inside the Kognita family, under a new ADR superseding ADR 0008. Kognibase is its canonical Git-versioned Markdown vault. Kognita is the deterministic runtime governance control plane, while Kontexa runs agents and acts. With Kognita connected, every caller reaches Kognos through Kognita, the one way in. Kognos can also run alone, as a knowledge vault that any agent stores to and searches over MCP. Importing Kognita never loads Kognos or graph or provider SDKs.
 
 ## Ontology and ingestion
 
@@ -24,7 +24,7 @@ The `IndexBackend` interface defines `index_note`, `remove_note`, `search_text`,
 
 ## Firm Brain MCP contract
 
-Every tool is mounted behind Kognita's proxy and uses its caller scope.
+Behind Kognita's proxy, every tool uses its caller scope. An open vault serves the same tools directly, with `remember` in place of `propose`.
 
 | Tool | Contract |
 | --- | --- |
@@ -58,13 +58,34 @@ Write-back tiers are Working, Relationship, Institutional and Verified fact, eac
 | Kognos | Provides the Firm Brain retrieval and proposal service. |
 | Kognibase | Stores the canonical Git-versioned Markdown knowledge vault. |
 
+## Who owns what
+
+| Part | Job | Does not |
+| --- | --- | --- |
+| Kontexa | Runs agents, alone or with Kognita | Decide policy, or call its run log evidence |
+| Kognita | Decides, approves and keeps the evidence | Run agents, or store business knowledge |
+| Kognos | Finds, checks and serves knowledge and memory | Decide who a caller is, or approve its own governed writes |
+| Kognibase | The vault folder that Kognos reads and writes | Contain any logic |
+
+- **Memory:** Kognos stores it. Kognita decides who may write it and keeps the proof. Working and relationship memory leave Kognita. Institutional standards stay there, because they are governance records.
+- **Search and document import:** these move from Kognita to Kognos, after Kognos has a server, a connection through Kognita, and HTML and Word import as an optional extra.
+- **Review queue:** it checks that data is correct. It never gives permission.
+
+## Running without Kognita
+
+`kognos serve` lets any agent store and retrieve directly. The README describes it.
+
+- Access is set in the server's configuration, never by what an agent says about itself.
+- Each note stored directly records which agent wrote it and is marked unverified until someone approves it, also if Kognita is connected later.
+- A vault is either open to direct connections or connected to Kognita, never both.
+
 ## Decisions
 
 | Decision | Rationale and boundary |
 | --- | --- |
 | Markdown in Git is canonical | Human review, history, and portable source files; indexes can be rebuilt. |
 | SQLite is the default | A local, zero-Docker deployment with no core Python dependencies. |
-| Scope is supplied by Kognita | Callers must not supply self-asserted entitlements; the proxy is the trust boundary. |
+| Scope is supplied by Kognita, or by the server's configuration when Kognos runs alone | Callers must not supply self-asserted entitlements. |
 | Separate valid and recorded time | Reconstruct both when information applied and when it was known. |
 | Proposals are not vault edits | Gated review and publication remain separate from retrieval. |
 | Ontologies and enterprise stores are adapters | Domain and deployment choices do not define the core contract. |
@@ -120,4 +141,6 @@ The current service records proposals, enforces the lock, asks the gate again wh
 
 ## Kognita integration points
 
-Kognita authenticates the agent, constructs `CallerContext`, mounts the dispatcher behind its MCP proxy, applies policy and proposal locks, and handles review and publication. Kognos does not authenticate callers itself. The index returns scoped citations and classification metadata to the proxy; health and signals support operational monitoring. Kognita remains independently importable without loading Kognos.
+This connection is not built yet.
+
+Kognita authenticates the agent, constructs `CallerContext`, mounts the dispatcher behind its MCP proxy, applies policy and proposal locks, and handles review and publication. Kognos does not authenticate callers itself in this setup. The index returns scoped citations and classification metadata to the proxy; health and signals support operational monitoring. Kognita remains independently importable without loading Kognos.

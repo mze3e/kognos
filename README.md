@@ -18,6 +18,40 @@ The Firm Brain contract has nine tools: `whoami`, `get_truth_map`, `get_context_
 
 `get_passage` in grep mode takes a restricted regular expression of up to 256 characters. The characters `+ * { ? (` are rejected anywhere in the query, including when escaped or inside a character class, so that a query cannot cause runaway backtracking. Use `|` for alternatives, such as `invoice|receipt`. `get_context_pack` accepts up to 4096 characters each for `purpose`, `entity` and `query`, and text search uses the first 64 distinct words.
 
+## Direct use, without Kognita
+
+Any agent that speaks MCP can store and find knowledge in a vault that its owner has opened:
+
+```bash
+kognos access open --vault ./vault
+kognos serve --config kognos.json --agent helper   # over standard input and output
+kognos serve --config kognos.json --http 8765      # http://127.0.0.1:8765/mcp
+```
+
+```json
+{
+  "vault": "./vault",
+  "db": "./kognos.sqlite3",
+  "agents": {
+    "helper": {
+      "token_env": "HELPER_TOKEN",
+      "collections": ["research"],
+      "zones": ["team"],
+      "max_classification": "internal",
+      "write": {"collection": "research", "zones": ["team"], "classification": "internal"}
+    }
+  }
+}
+```
+
+- **Access** comes only from this file. An agent cannot ask for more, and one without `write` can only read. Keep the file where agents cannot change it. An agent that can read the vault folder or the database directly is not limited by it.
+- **Over HTTP**, each agent sends its own token, which the server reads from the environment variable in `token_env`. The server listens on this machine only; to reach it from elsewhere, put a proxy with TLS in front.
+- **Storing:** `remember` writes a note to `direct/<agent>/` with the agent's name and as a draft. Every result says `verified: false` for it until a person sets `approval_status: approved` in the vault. An agent can correct its own unverified notes with `replaces`. The old note is closed, not deleted.
+- **Agents see drafts** within their access, including drafts by people and by other agents.
+- **Open or connected, never both.** A vault is connected unless its owner opens it. An open vault refuses calls through Kognita's connection, and a connected one refuses direct calls. After `kognos access connected --vault ./vault`, notes that agents stored stay drafts.
+
+`propose` is not offered here, because nobody would decide on the proposal. Search matches words; there are no limits yet on how much an agent may store. An answer holds at most 100 passages or matching lines, 100 links with no more than three between two notes, and 4 MB of data.
+
 See [the plan](docs/PLAN.md) for the architecture and roadmap. The JavaScript scaffold remains available separately. MIT licensed; see [LICENSE](LICENSE).
 
 ## Python quickstart

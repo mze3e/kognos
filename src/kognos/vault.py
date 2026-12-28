@@ -6,6 +6,7 @@ import hashlib
 import difflib
 import os
 import re
+import time
 import uuid
 from contextlib import contextmanager
 try:
@@ -390,8 +391,11 @@ def publish_file(temporary: Path, path: Path) -> None:
 
 
 @contextmanager
-def file_lock(path: Path):
-    """Hold ``path`` exclusively across processes; the system frees it if one dies."""
+def file_lock(path: Path, timeout: float | None = None):
+    """Hold ``path`` exclusively across processes; the system frees it if one dies.
+
+    With ``timeout``, TimeoutError after that many seconds. Windows always gives up after about ten.
+    """
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
         path.open("xb").close()
@@ -399,7 +403,17 @@ def file_lock(path: Path):
         pass
     # Read-only is enough for flock, so another user's lock file does not block this one.
     with path.open("rb" if fcntl else "a+b") as stream:
-        if fcntl:
+        if fcntl and timeout is not None:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError("The vault is busy; try again") from None
+                    time.sleep(0.02)
+        elif fcntl:
             fcntl.flock(stream, fcntl.LOCK_EX)
         else:
             stream.seek(0)
