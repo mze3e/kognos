@@ -43,3 +43,27 @@ def test_vectors_remove_and_rebuild(setup):
     assert index.remove_note('a') and not index.remove_note('a')
     assert index.rebuild_from_vault(vault) == 3
     assert len(index.filter_catalog()) == 2
+
+
+def test_hidden_documents_do_not_change_visible_relevance(setup):
+    vault, index, _ = setup
+    filters = CatalogFilter(collections=["policies"], zones=["advisory"], max_classification="internal")
+    before = index.search_text("alpha", filters=filters)
+    assert before
+    (vault / "other.md").write_text(
+        "---\ncollection: policies\nclassification: internal\nzones: [other]\napproval_status: approved\n---\n"
+        + "alpha " * 1000
+    )
+    index.index_note(load_note(vault / "other.md", vault))
+    assert index.search_text("alpha", filters=filters) == before
+
+
+def test_scoped_search_preserves_outer_transaction(setup):
+    _, index, _ = setup
+    index.conn.execute("BEGIN")
+    index.conn.execute("INSERT INTO metadata VALUES ('test-snapshot', 'open')")
+    assert index.search_text("alpha")
+    assert index.conn.in_transaction
+    assert not index.conn.execute("SELECT 1 FROM sqlite_temp_master WHERE name LIKE 'scoped%'").fetchone()
+    index.conn.rollback()
+    assert not index.conn.execute("SELECT 1 FROM metadata WHERE key='test-snapshot'").fetchone()

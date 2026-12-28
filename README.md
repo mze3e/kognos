@@ -143,3 +143,9 @@ The command prints the document contents. Use trusted local files and
 keep output within the document's access boundary. Review, classification
 and authorization are still required before storage. The parser cannot
 publish to a vault, change approvals or write to the search index.
+
+For SQLite text search, BM25 statistics come from the caller's eligible
+sections only. Ranking uses a temporary in-memory FTS5 table inside a
+savepoint on the original connection. This keeps excluded documents out
+of visible scores at the cost of rebuilding the eligible text corpus for
+each query. Size memory for the largest scope a caller can access.
