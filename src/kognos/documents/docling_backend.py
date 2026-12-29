@@ -188,6 +188,7 @@ def tree_from_document(document: Any, *, markdown: bool = True) -> ParsedBlock:
     nodes: list[tuple[str, str, ParsedBlock]] = []
     parents = {_self_ref(group): _parent_ref(group)
                for group in getattr(document, "groups", ()) if _self_ref(group)}
+    table_refs: set[str] = set()
     for entry in document.iterate_items():
         item = entry[0] if isinstance(entry, tuple) else entry
         block = block_from_item(item)
@@ -200,7 +201,17 @@ def tree_from_document(document: Any, *, markdown: bool = True) -> ParsedBlock:
                 raise DocumentError("Cyclic document group")
             seen.add(parent)
             parent = parents[parent]
-        nodes.append((_self_ref(item), parent, block))
+        ref = _self_ref(item)
+        if parent in table_refs:
+            if ref:
+                table_refs.add(ref)
+            continue
+        if block.label == "table":
+            if markdown:
+                raise DocumentError("Markdown tables are unsupported; no passages returned")
+            if ref:
+                table_refs.add(ref)
+        nodes.append((ref, parent, block))
     if _headings_are_nested(nodes):
         return link_by_parent(nodes)
     return blocks_to_tree(

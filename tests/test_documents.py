@@ -101,3 +101,40 @@ def test_word_controls_and_heading(tmp_path):
     assert convert_path(path).children[0].level == 1
     assert source_text(path) == "Heading\nAlpha\tBeta\nGamma"
     assert parse_document(path)[0].locator.charspan == (0, len(source_text(path)))
+
+
+def test_implicit_head_end_and_formatted_table(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "formatted.html"
+    path.write_text('<head><meta charset="utf-8"><body><h1>Guide</h1>'
+                    '<table><tr><th>State</th><td><b>Active</b></td></tr></table>')
+    passage, = parse_document(path)
+    assert passage.text.count("Active") == 1
+    assert "State" in passage.text
+    assert passage.locator.section_path == ("Guide",)
+
+
+def test_markdown_table_reports_unsupported_format(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "grid.md"
+    path.write_text("# States\n\n| Name | Status |\n| --- | --- |\n| Test | Active |\n")
+    with pytest.raises(DocumentError, match="Markdown tables"):
+        parse_document(path)
+
+
+def test_word_page_and_column_breaks(tmp_path):
+    pytest.importorskip("docling")
+    from docx import Document
+    from docx.enum.text import WD_BREAK
+    path = tmp_path / "breaks.docx"
+    doc = Document()
+    run = doc.add_paragraph().add_run("Alpha")
+    run.add_break(WD_BREAK.PAGE)
+    run.add_text("Beta")
+    run.add_break(WD_BREAK.COLUMN)
+    run.add_text("Gamma")
+    run.add_break()
+    run.add_text("Delta")
+    doc.save(path)
+    assert source_text(path) == "AlphaBetaGamma\nDelta"
+    assert parse_document(path)[0].locator.charspan == (0, len(source_text(path)))

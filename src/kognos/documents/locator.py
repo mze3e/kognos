@@ -98,7 +98,8 @@ def _docx_text(path: Path) -> str:
     controls = {_W + "tab": "\t", _W + "br": "\n", _W + "cr": "\n"}
     paragraphs = [
         "".join((node.text or "") if node.tag == _W + "t" else controls.get(node.tag, "")
-                for node in paragraph.iter())
+                for node in paragraph.iter()
+                if node.tag != _W + "br" or node.get(_W + "type") in (None, "textWrapping"))
         for paragraph in root.iter(_W + "p")
     ]
     return "\n".join(paragraphs)

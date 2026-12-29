@@ -95,6 +95,8 @@ class _VisibleHTML(HTMLParser):
         return self.lines[line - 1] + column
 
     def handle_starttag(self, tag, attrs):
+        if tag == "body":
+            self.hidden.discard("head")
         if tag in {"script", "style", "head"}:
             self.hidden.add(tag)
         elif tag in {"br", "td", "th", "tr", "p", "div", "li"} and not self.hidden:
