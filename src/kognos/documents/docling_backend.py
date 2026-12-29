@@ -188,10 +188,29 @@ def tree_from_document(document: Any, *, markdown: bool = True) -> ParsedBlock:
     nodes: list[tuple[str, str, ParsedBlock]] = []
     parents = {_self_ref(group): _parent_ref(group)
                for group in getattr(document, "groups", ()) if _self_ref(group)}
+    inline = {_self_ref(group): group for group in getattr(document, "groups", ())
+              if _label_name(group) == "inline"}
+    consumed: set[str] = set()
     table_refs: set[str] = set()
     for entry in document.iterate_items():
         item = entry[0] if isinstance(entry, tuple) else entry
+        if _self_ref(item) in consumed:
+            continue
         block = block_from_item(item)
+        label = _label_name(item)
+        if block is None and label in {"title", "section_header"}:
+            parts = []
+            for child in getattr(item, "children", ()):
+                group = inline.get(child.cref)
+                if group is not None:
+                    for ref in group.children:
+                        parts.append(_text_of(ref.resolve(document)))
+                        consumed.add(ref.cref)
+            heading = " ".join(filter(None, parts))
+            if not heading:
+                raise DocumentError("Cannot recover the heading boundary")
+            block = ParsedBlock(text=heading, label=label, level=_level_of(item, label),
+                                provenance=_provenance_of(item))
         if block is None:
             continue
         parent = _parent_ref(item)

@@ -84,6 +84,8 @@ class _VisibleHTML(HTMLParser):
 
     def __init__(self, source: str):
         super().__init__(convert_charrefs=False)
+        self.references: set[int] = set()
+        self.source = source
         self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
         self.ranges: list[tuple[int, int]] = []
         self.hidden = set()
@@ -111,10 +113,47 @@ class _VisibleHTML(HTMLParser):
             self.ranges.append((self.source_offset(), len(data)))
 
     def handle_entityref(self, name):
-        self.handle_data("&" + name + ";")
+        self.references.add(self.source_offset())
+        raw = "&" + name
+        if self.source.startswith(raw + ";", self.source_offset()):
+            raw += ";"
+        self.handle_data(raw)
 
     def handle_charref(self, name):
-        self.handle_data("&#" + name + ";")
+        self.handle_entityref("#" + name)
+
+
+def _markdown_ranges(source: str) -> list[tuple[int, int]]:
+    """Keep link labels, excluding destinations with balanced parentheses."""
+    start = 0
+    ranges = []
+    for match in re.finditer(r"(?<!\\)\]\(", source):
+        if match.start() < start:
+            continue
+        depth = 1
+        index = match.end()
+        while depth and index < len(source) and source[index] != "\n":
+            if source[index] == "\\":
+                index += 2
+                continue
+            depth += (source[index] == "(") - (source[index] == ")")
+            index += 1
+        if not depth:
+            ranges.append((start, match.start() + 1 - start))
+            start = index
+    ranges.append((start, len(source) - start))
+    visible = []
+    formatting = re.compile(r"(?<!\\)(\*\*|__|\*|_|~{2}|`)(?=\S)([^\n]+?)(?<!\s)\1")
+    for start, size in ranges:
+        end = start + size
+        for mark in formatting.finditer(source, start, end):
+            if mark.start() > start:
+                visible.append((start, mark.start() - start))
+            visible.append((mark.start(2), len(mark.group(2))))
+            start = mark.end()
+        if end > start:
+            visible.append((start, end - start))
+    return visible
 
 
 _ENTITY = re.compile(r"&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
@@ -140,7 +179,10 @@ class _SourceView:
         starts: list[int] = []
         ends: list[int] = []
         is_html = suffix in {".htm", ".html"}
-        ranges = _VisibleHTML(source).ranges if is_html else [(0, len(source))]
+        parser = _VisibleHTML(source) if is_html else None
+        ranges = parser.ranges if parser else [(0, len(source))]
+        if suffix in {".md", ".markdown"}:
+            ranges = _markdown_ranges(source)
         for index, size in ranges:
             length = min(index + size, len(source))
             if not size and chars and chars[-1] != " ":
@@ -153,6 +195,9 @@ class _SourceView:
                 if entity is not None:
                     decoded = html.unescape(entity.group(0))
                     end = entity.end()
+                elif parser and index in parser.references:
+                    decoded = html.unescape(source[index:length])
+                    end = length
                 elif escape is not None:
                     decoded = escape.group(1)
                     end = escape.end()
@@ -197,7 +242,7 @@ def _block_spans(root: ParsedBlock, source: str, suffix: str) -> dict[int, tuple
         needle = node.text.strip()
         if needle and node.label != "document":
             span = view.find(needle, cursor)
-            if suffix not in {".html", ".htm"}:
+            if suffix == ".docx":
                 at = source.find(needle, cursor)
                 if at >= 0 and (span is None or at < span[0]):
                     span = (at, at + len(needle))

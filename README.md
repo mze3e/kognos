@@ -145,7 +145,8 @@ and authorization are still required before storage. The parser cannot
 publish to a vault, change approvals or write to the search index.
 
 For SQLite text search, BM25 statistics come from the caller's eligible
-sections only. Ranking uses a temporary in-memory FTS5 table inside a
-savepoint on the original connection. This keeps excluded documents out
+sections only. Ranking uses a temporary in-memory FTS5 table on a separate
+SQLite connection closed in a finally block. Scratch writes cannot roll back
+the caller’s transaction. This keeps excluded documents out
 of visible scores at the cost of rebuilding the eligible text corpus for
 each query. Size memory for the largest scope a caller can access.

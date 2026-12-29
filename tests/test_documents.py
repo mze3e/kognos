@@ -138,3 +138,25 @@ def test_word_page_and_column_breaks(tmp_path):
     doc.save(path)
     assert source_text(path) == "AlphaBetaGamma\nDelta"
     assert parse_document(path)[0].locator.charspan == (0, len(source_text(path)))
+
+
+def test_inline_heading_is_a_section_boundary(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "sections.md"
+    path.write_text("# Public\n\nVisible\n\n## Restricted **annex**\n\nSecret\n")
+    public, restricted = parse_document(path)
+    assert "Secret" not in public.text
+    assert restricted.locator.section_path == ("Public", "Restricted annex")
+    assert "Secret" in restricted.text
+
+
+@pytest.mark.parametrize(("suffix", "source"), [
+    (".md", "# [Guide](Guide)\n\nGuide"),
+    (".html", "<h1>Guide</h1><p>Copyright &copy today</p>"),
+])
+def test_visible_text_end(tmp_path, suffix, source):
+    pytest.importorskip("docling")
+    path = tmp_path / ("guide" + suffix)
+    path.write_text(source)
+    passage, = parse_document(path)
+    assert passage.locator.charspan[1] == len(source.removesuffix("</p>"))
