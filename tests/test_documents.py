@@ -238,3 +238,15 @@ def test_hidden_copy_cannot_supply_citation(tmp_path, hidden):
     path.write_text(hidden + "<p>Copy</p>")
     with pytest.raises(DocumentError, match="hidden HTML"):
         parse_document(path)
+
+
+def test_markdown_comparison_is_not_a_hidden_tag(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "limits.md"
+    text = "Keep x < 10. The hidden variable is private."
+    path.write_text("# Limits\n\n" + text)
+    passage, = parse_document(path)
+    assert text in passage.text
+    path.write_text("# Limits\n\n<span hidden>private</span>")
+    with pytest.raises(DocumentError, match="hidden HTML"):
+        parse_document(path)

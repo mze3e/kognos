@@ -82,8 +82,9 @@ def _locator(
 class _VisibleHTML(HTMLParser):
     """Collect raw text ranges, excluding attributes, comments and scripts."""
 
-    def __init__(self, source: str):
+    def __init__(self, source: str, *, markdown: bool = False):
         super().__init__(convert_charrefs=False)
+        self.markdown = markdown
         self.references: set[int] = set()
         self.source = source
         self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
@@ -102,6 +103,8 @@ class _VisibleHTML(HTMLParser):
         return self.lines[line - 1] + column
 
     def handle_starttag(self, tag, attrs):
+        if self.markdown and tag in {"h1", "h2", "h3", "h4", "h5", "h6", "template"}:
+            raise DocumentError("Embedded HTML boundaries are unsupported in Markdown")
         attributes = dict(attrs)
         style = re.sub(r"\s+", "", attributes.get("style") or "").lower()
         if (tag == "noscript" or "hidden" in attributes or "display:none" in style

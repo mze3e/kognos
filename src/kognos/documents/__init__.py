@@ -20,13 +20,9 @@ def parse_document(source: Path | str, *, document: str | None = None) -> list[P
         snapshot = Path(directory) / ("input" + path.suffix.lower())
         snapshot.write_bytes(path.read_bytes())
         text = source_text(snapshot)
-        if snapshot.suffix in {".md", ".markdown"}:
-            import re
-            if re.search(r"<\s*/?\s*(?:h[1-6]|noscript|template)\b|<[^>]+(?:hidden|display\s*:\s*none)", text, re.I):
-                raise DocumentError("Embedded HTML boundaries are unsupported in Markdown")
-        if snapshot.suffix in {".htm", ".html"}:
+        if snapshot.suffix in {".md", ".markdown", ".htm", ".html"}:
             from .chunker import _VisibleHTML
-            _VisibleHTML(text)
+            _VisibleHTML(text, markdown=snapshot.suffix in {".md", ".markdown"})
         try:
             root = convert_path(snapshot)
         except DocumentError:
