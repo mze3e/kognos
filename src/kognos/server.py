@@ -253,11 +253,8 @@ class DirectServer:
         text = text.replace("\r\n", "\n").replace("\r", "\n").strip()
         if not title or len(title) > 200 or len(source) > 1000 or any(not char.isprintable() for char in title + source):
             raise ValueError("A title is one line of up to 200 characters, and a source one line of up to 1000")
-        if not text or len(text.encode("utf-8")) > MAX_TEXT:
-            raise ValueError("A note needs text of up to 64 KB")
-        # Either would fill an answer, so that other agents' searches fail.
-        if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text) or any(line.lstrip().startswith("#") and len(line) > 1000 for line in text.splitlines()):
-            raise ValueError("The text holds a control character, or a heading longer than 1000 characters")
+        from .writeback import validate_note_text
+        validate_note_text(text)
         if expires_at is not None:
             expires_at = _instant(expires_at).isoformat()
             if _instant(expires_at) <= datetime.now(timezone.utc):

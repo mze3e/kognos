@@ -644,7 +644,7 @@ class SqliteIndex:
             ))
             rows = ranking.execute(
                 "SELECT note_id, anchor, bm25(scoped) AS rank FROM temp.scoped WHERE scoped MATCH ? "
-                "ORDER BY rank, note_id, anchor LIMIT ?", (expression, limit))
+                "ORDER BY rank, note_id, anchor LIMIT ?", (expression, min(limit, len(eligible))))
             for note_id, anchor, rank in rows:
                 note, section = eligible[note_id, anchor]
                 hits.append(SearchHit(note_id, note["path"], anchor, note["title"],

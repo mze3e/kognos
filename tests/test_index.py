@@ -100,3 +100,8 @@ def test_interrupted_ranking_preserves_transaction(setup, monkeypatch):
     assert index.conn.in_transaction
     assert index.conn.execute("SELECT value FROM marker").fetchone()[0] == 42
     index.conn.rollback()
+
+
+def test_search_limit_cannot_overflow_sqlite(setup):
+    _, index, _ = setup
+    assert index.search_text("alpha", limit=2**63) == index.search_text("alpha")

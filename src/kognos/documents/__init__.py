@@ -20,6 +20,9 @@ def parse_document(source: Path | str, *, document: str | None = None) -> list[P
         snapshot = Path(directory) / ("input" + path.suffix.lower())
         snapshot.write_bytes(path.read_bytes())
         text = source_text(snapshot)
+        if snapshot.suffix in {".htm", ".html"}:
+            from .chunker import _VisibleHTML
+            _VisibleHTML(text)
         try:
             root = convert_path(snapshot)
         except DocumentError:

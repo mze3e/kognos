@@ -160,3 +160,53 @@ def test_visible_text_end(tmp_path, suffix, source):
     path.write_text(source)
     passage, = parse_document(path)
     assert passage.locator.charspan[1] == len(source.removesuffix("</p>"))
+
+
+@pytest.mark.parametrize("suffix", [".md", ".html"])
+def test_crlf_coordinates_are_raw(tmp_path, suffix):
+    pytest.importorskip("docling")
+    path = tmp_path / ("cap" + suffix)
+    raw = ("<p>filler</p>\r\n" * 40 + "<h2>Cap</h2>\r\n<p>SGD 500</p>"
+           if suffix == ".html" else "filler\r\n\r\n" * 40 + "## Cap\r\n\r\nSGD 500")
+    path.write_bytes(raw.encode())
+    passage = parse_document(path)[-1]
+    assert source_text(path) == raw
+    assert raw[slice(*passage.locator.charspan)] == raw[raw.index("Cap"):].removesuffix("</p>")
+
+
+def test_table_heading_refused(tmp_path):
+    path = tmp_path / "nested.html"
+    path.write_text("<h1>Public</h1><table><tr><td><h2>Restricted annex</h2><p>secret</p></td></tr></table>")
+    with pytest.raises(DocumentError, match="inside tables"):
+        parse_document(path)
+
+
+def test_template_does_not_supply_coordinates(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "template.html"
+    raw = "<template>Visible</template><h1>Visible</h1><p>Body</p>"
+    path.write_text(raw)
+    assert parse_document(path)[0].locator.charspan[0] == raw.rindex("Visible")
+
+
+@pytest.mark.parametrize(("heading", "visible"), [
+    ("Go [home](https://example.org) today", "Go home today"),
+    ("A **bold and *italic* word**", "A bold and italic word"),
+])
+def test_nested_markdown_heading_text(tmp_path, heading, visible):
+    pytest.importorskip("docling")
+    path = tmp_path / "head.md"
+    path.write_text(f"# First\n\nText\n\n## {heading}\n\nDetail")
+    first, second = parse_document(path)
+    assert "Detail" not in first.text
+    assert second.locator.section_path == ("First", visible)
+    assert second.locator.charspan[1] == len(path.read_bytes())
+
+
+def test_unknown_word_encoding_is_a_document_error(tmp_path):
+    import zipfile
+    path = tmp_path / "bad-encoding.docx"
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("word/document.xml", '<?xml version="1.0" encoding="unknown-encoding"?><a/>')
+    with pytest.raises(DocumentError):
+        source_text(path)

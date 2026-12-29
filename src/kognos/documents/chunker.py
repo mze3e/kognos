@@ -88,6 +88,7 @@ class _VisibleHTML(HTMLParser):
         self.source = source
         self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
         self.ranges: list[tuple[int, int]] = []
+        self.tables = 0
         self.hidden = set()
         self.feed(source)
         self.close()
@@ -97,15 +98,23 @@ class _VisibleHTML(HTMLParser):
         return self.lines[line - 1] + column
 
     def handle_starttag(self, tag, attrs):
+        if tag == "table":
+            self.tables += 1
+        if self.tables and tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+            raise DocumentError("Headings inside tables cannot be scoped safely")
+        if tag == "template" and tag in self.hidden:
+            raise DocumentError("Ambiguous nested HTML templates")
         if tag == "body":
             self.hidden.discard("head")
-        if tag in {"script", "style", "head"}:
+        if tag in {"script", "style", "head", "template"}:
             self.hidden.add(tag)
         elif tag in {"br", "td", "th", "tr", "p", "div", "li"} and not self.hidden:
             self.ranges.append((self.source_offset(), 0))
 
     def handle_endtag(self, tag):
-        if tag in {"script", "style", "head"}:
+        if tag == "table":
+            self.tables = max(0, self.tables - 1)
+        if tag in {"script", "style", "head", "template"}:
             self.hidden.discard(tag)
 
     def handle_data(self, data):
@@ -139,20 +148,33 @@ def _markdown_ranges(source: str) -> list[tuple[int, int]]:
             depth += (source[index] == "(") - (source[index] == ")")
             index += 1
         if not depth:
-            ranges.append((start, match.start() + 1 - start))
+            opening = source.rfind("[", start, match.start())
+            if opening < start:
+                continue
+            if opening > start:
+                ranges.append((start, opening - start))
+            if match.start() > opening + 1:
+                ranges.append((opening + 1, match.start() - opening - 1))
             start = index
     ranges.append((start, len(source) - start))
     visible = []
     formatting = re.compile(r"(?<!\\)(\*\*|__|\*|_|~{2}|`)(?=\S)([^\n]+?)(?<!\s)\1")
-    for start, size in ranges:
-        end = start + size
+    def emit(start: int, end: int, depth: int = 0) -> None:
+        if depth > 32:
+            raise DocumentError("Excessive Markdown nesting")
         for mark in formatting.finditer(source, start, end):
             if mark.start() > start:
                 visible.append((start, mark.start() - start))
-            visible.append((mark.start(2), len(mark.group(2))))
+            if mark.group(1) == "`":
+                visible.append((mark.start(2), len(mark.group(2))))
+            else:
+                emit(mark.start(2), mark.end(2), depth + 1)
             start = mark.end()
         if end > start:
             visible.append((start, end - start))
+
+    for start, size in ranges:
+        emit(start, start + size)
     return visible
 
 

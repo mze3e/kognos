@@ -9,6 +9,7 @@ Nothing here fills a missing page or span with a guess.
 from __future__ import annotations
 
 import zipfile
+import zlib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass
 from pathlib import Path
@@ -65,7 +66,7 @@ def source_text(path: Path) -> str:
         return _docx_text(path)
     if suffix in _TEXT_SUFFIXES:
         try:
-            return path.read_text(encoding="utf-8")
+            return path.read_bytes().decode("utf-8")
         except UnicodeDecodeError as exc:
             raise DocumentError(
                 "document is not UTF-8; ingestion does not guess an encoding "
@@ -87,11 +88,11 @@ def _docx_text(path: Path) -> str:
                     "docx has no word/document.xml; ingestion does not invent "
                     "a character span and indexes nothing"
                 ) from exc
-    except zipfile.BadZipFile as exc:
+    except (zipfile.BadZipFile, OSError, RuntimeError, EOFError, zlib.error) as exc:
         raise DocumentError("docx could not be read; ingestion indexes nothing") from exc
     try:
         root = ET.fromstring(payload)
-    except ET.ParseError as exc:
+    except (ET.ParseError, LookupError, ValueError) as exc:
         raise DocumentError(
             "docx document.xml could not be read; ingestion indexes nothing"
         ) from exc

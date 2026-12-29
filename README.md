@@ -150,3 +150,15 @@ SQLite connection closed in a finally block. Scratch writes cannot roll back
 the caller’s transaction. This keeps excluded documents out
 of visible scores at the cost of rebuilding the eligible text corpus for
 each query. Size memory for the largest scope a caller can access.
+
+An interrupt on the catalog connection stops its own SQL. It does not
+interrupt a ranking query already running on the scratch connection.
+A proxy must withhold canceled results and wait for the worker to settle.
+The shared index still scans rows and checks eligibility. Search scores
+are scoped, but timing isolation is not guaranteed. Use separate vaults
+and indexes when tenants require timing isolation.
+
+Document citations use character offsets into the original UTF-8 text,
+including both characters in CRLF. Headings inside HTML tables are refused
+because flattening them could merge sections with different access rules.
+Markdown tables are unsupported. Word offsets refer to the extracted text.
