@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import bisect
 import html
+from html.parser import HTMLParser
 import re
 from dataclasses import dataclass
 
@@ -78,6 +79,42 @@ def _locator(
     )
 
 
+class _VisibleHTML(HTMLParser):
+    """Collect raw text ranges, excluding attributes, comments and scripts."""
+
+    def __init__(self, source: str):
+        super().__init__(convert_charrefs=False)
+        self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
+        self.ranges: list[tuple[int, int]] = []
+        self.hidden = set()
+        self.feed(source)
+        self.close()
+
+    def source_offset(self) -> int:
+        line, column = self.getpos()
+        return self.lines[line - 1] + column
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"script", "style", "head"}:
+            self.hidden.add(tag)
+        elif tag in {"br", "td", "th", "tr", "p", "div", "li"} and not self.hidden:
+            self.ranges.append((self.source_offset(), 0))
+
+    def handle_endtag(self, tag):
+        if tag in {"script", "style", "head"}:
+            self.hidden.discard(tag)
+
+    def handle_data(self, data):
+        if not self.hidden:
+            self.ranges.append((self.source_offset(), len(data)))
+
+    def handle_entityref(self, name):
+        self.handle_data("&" + name + ";")
+
+    def handle_charref(self, name):
+        self.handle_data("&#" + name + ";")
+
+
 _ENTITY = re.compile(r"&(#[0-9]+|#[xX][0-9a-fA-F]+|[A-Za-z][A-Za-z0-9]*);")
 _MD_ESCAPE = re.compile(r"\\([!-/:-@\[-`{-~])")
 
@@ -96,34 +133,40 @@ class _SourceView:
     ends: tuple[int, ...]
 
     @classmethod
-    def of(cls, source: str) -> "_SourceView":
+    def of(cls, source: str, suffix: str) -> "_SourceView":
         chars: list[str] = []
         starts: list[int] = []
         ends: list[int] = []
-        index = 0
-        length = len(source)
-        while index < length:
-            entity = _ENTITY.match(source, index) if source[index] == "&" else None
-            escape = _MD_ESCAPE.match(source, index) if source[index] == "\\" else None
-            if entity is not None:
-                decoded = html.unescape(entity.group(0))
-                end = entity.end()
-            elif escape is not None:
-                decoded = escape.group(1)
-                end = escape.end()
-            else:
-                decoded = source[index]
-                end = index + 1
-            for char in decoded:
-                if char.isspace():
-                    if chars and chars[-1] == " ":
-                        ends[-1] = end
-                        continue
-                    char = " "
-                chars.append(char)
+        is_html = suffix in {".htm", ".html"}
+        ranges = _VisibleHTML(source).ranges if is_html else [(0, len(source))]
+        for index, size in ranges:
+            length = min(index + size, len(source))
+            if not size and chars and chars[-1] != " ":
+                chars.append(" ")
                 starts.append(index)
-                ends.append(end)
-            index = end
+                ends.append(index)
+            while index < length:
+                entity = _ENTITY.match(source, index) if suffix != ".docx" and source[index] == "&" else None
+                escape = _MD_ESCAPE.match(source, index) if not is_html and suffix != ".docx" and source[index] == "\\" else None
+                if entity is not None:
+                    decoded = html.unescape(entity.group(0))
+                    end = entity.end()
+                elif escape is not None:
+                    decoded = escape.group(1)
+                    end = escape.end()
+                else:
+                    decoded = source[index]
+                    end = index + 1
+                for char in decoded:
+                    if char.isspace():
+                        if chars and chars[-1] == " ":
+                            ends[-1] = end
+                            continue
+                        char = " "
+                    chars.append(char)
+                    starts.append(index)
+                    ends.append(end)
+                index = end
         return cls("".join(chars), tuple(starts), tuple(ends))
 
     def find(self, needle: str, cursor: int) -> tuple[int, int] | None:
@@ -137,7 +180,7 @@ class _SourceView:
         return self.starts[at], self.ends[at + len(folded) - 1]
 
 
-def _block_spans(root: ParsedBlock, source: str) -> dict[int, tuple[int, int]]:
+def _block_spans(root: ParsedBlock, source: str, suffix: str) -> dict[int, tuple[int, int]]:
     """Locate every block in ``source``, in reading order.
 
     The search starts after the previous block. A block the source does not
@@ -145,22 +188,17 @@ def _block_spans(root: ParsedBlock, source: str) -> dict[int, tuple[int, int]]:
     """
     spans: dict[int, tuple[int, int]] = {}
     cursor = 0
-    view: _SourceView | None = None
+    view = _SourceView.of(source, suffix)
 
     def walk(node: ParsedBlock) -> None:
-        nonlocal cursor, view
+        nonlocal cursor
         needle = node.text.strip()
         if needle and node.label != "document":
-            at = source.find(needle, cursor)
-            if at >= 0:
-                span = (at, at + len(needle))
-            else:
-                # The parser decodes entities and escapes (``&amp;`` is ``&``)
-                # and folds whitespace. Search the decoded view and map the
-                # match back to source offsets; still never a guess.
-                if view is None:
-                    view = _SourceView.of(source)
-                span = view.find(needle, cursor)
+            span = view.find(needle, cursor)
+            if suffix not in {".html", ".htm"}:
+                at = source.find(needle, cursor)
+                if at >= 0 and (span is None or at < span[0]):
+                    span = (at, at + len(needle))
             if span is None:
                 raise DocumentError(
                     "a passage was not found in the source text; "
@@ -185,7 +223,7 @@ def _global_span(
 
 
 def chunk(
-    root: ParsedBlock, *, document: str, source: str | None = None
+    root: ParsedBlock, *, document: str, source: str | None = None, suffix: str = ".md"
 ) -> list[Passage]:
     """Split ``root`` into one passage per section.
 
@@ -202,7 +240,7 @@ def chunk(
         raise DocumentError(
             "a document reference is required; ingestion does not invent one"
         )
-    spans = _block_spans(root, source) if source is not None else None
+    spans = _block_spans(root, source, suffix) if source is not None else None
 
     passages: list[Passage] = []
 

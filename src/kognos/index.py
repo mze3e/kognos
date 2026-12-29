@@ -623,10 +623,19 @@ class SqliteIndex:
         # BM25 uses corpus-wide statistics even when SQL filters its results.
         # Build the ranking corpus from the authorized snapshot only.
         hits = []
-        ranking = self.conn
-        # Keep tracing, cancellation and the outer snapshot on this connection.
-        ranking.execute("SAVEPOINT scoped_read")
+        # Short circuit misses without reading bodies or scoring the global index.
+        candidates = self.conn.execute(
+            "SELECT note_id, anchor FROM notes_fts WHERE notes_fts MATCH ?", (expression,))
         try:
+            if not any((row[0], row[1]) in eligible for row in candidates):
+                return []
+        finally:
+            candidates.close()
+        # A cancelled SQLite write can roll back even an enclosing savepoint.
+        # Keep all scratch writes off the caller's (possibly read-only) connection.
+        ranking = sqlite3.connect(":memory:")
+        try:
+            ranking.execute("PRAGMA temp_store = MEMORY")
             ranking.execute("CREATE VIRTUAL TABLE temp.scoped USING fts5(note_id UNINDEXED, anchor UNINDEXED, title, collection, body)")
             ranking.executemany("INSERT INTO temp.scoped VALUES (?,?,?,?,?)", (
                 (note_id, anchor, note["title"] or note_id, note["collection"],
@@ -641,8 +650,7 @@ class SqliteIndex:
                 hits.append(SearchHit(note_id, note["path"], anchor, note["title"],
                                       section["classification"], note["content_hash"], section["body"], -rank))
         finally:
-            ranking.execute("ROLLBACK TO scoped_read")
-            ranking.execute("RELEASE scoped_read")
+            ranking.close()
         return hits
 
     def search_vector(self, query_vector: Sequence[float], *, limit: int = 10, filters: CatalogFilter | None = None, min_score: float = 0.0) -> list[SearchHit]:

@@ -95,8 +95,10 @@ def _docx_text(path: Path) -> str:
         raise DocumentError(
             "docx document.xml could not be read; ingestion indexes nothing"
         ) from exc
+    controls = {_W + "tab": "\t", _W + "br": "\n", _W + "cr": "\n"}
     paragraphs = [
-        "".join(node.text or "" for node in paragraph.iter(_W + "t"))
+        "".join((node.text or "") if node.tag == _W + "t" else controls.get(node.tag, "")
+                for node in paragraph.iter())
         for paragraph in root.iter(_W + "p")
     ]
     return "\n".join(paragraphs)

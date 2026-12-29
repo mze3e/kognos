@@ -66,3 +66,38 @@ def test_missing_extra_names_install_command(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "docling.datamodel.base_models", None)
     with pytest.raises(DocumentError, match=r"kognos\[docling\]"):
         parse_document(source)
+
+
+def test_html_visible_offsets(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "offsets.html"
+    source = ('<h1 title="Use caution today">Use <em>caution</em> today</h1>'
+              '<p>Tom &amp; Jerry</p><h1>Again</h1><p>Tom & Jerry</p>')
+    path.write_text(source)
+    first, second = parse_document(path)
+    assert source[slice(*first.locator.charspan)] == "Use <em>caution</em> today</h1><p>Tom &amp; Jerry"
+    assert source[slice(*second.locator.charspan)].endswith("Tom & Jerry")
+
+
+def test_nested_list_and_table(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "table.html"
+    path.write_text("<h1>Parent</h1><h2>Child</h2><ul><li>Nested</li></ul>"
+                    "<table><tr><th>State</th></tr><tr><td>Active</td></tr></table>")
+    child = parse_document(path)[-1]
+    assert child.locator.section_path == ("Parent", "Child")
+    assert all(word in child.text for word in ("Nested", "State", "Active"))
+
+
+def test_word_controls_and_heading(tmp_path):
+    pytest.importorskip("docling")
+    from docx import Document
+    from kognos.documents.docling_backend import convert_path
+    path = tmp_path / "word.docx"
+    doc = Document()
+    doc.add_heading("Heading", level=1)
+    doc.add_paragraph("Alpha\tBeta\nGamma")
+    doc.save(path)
+    assert convert_path(path).children[0].level == 1
+    assert source_text(path) == "Heading\nAlpha\tBeta\nGamma"
+    assert parse_document(path)[0].locator.charspan == (0, len(source_text(path)))

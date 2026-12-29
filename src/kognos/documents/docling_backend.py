@@ -75,6 +75,12 @@ def _text_of(item: Any) -> str:
     text = getattr(item, "text", None)
     if isinstance(text, str) and text.strip():
         return text.strip()
+    if _label_name(item) == "table":
+        cells = getattr(getattr(item, "data", None), "table_cells", ())
+        body = " ".join(cell.text.strip() for cell in cells if cell.text.strip())
+        if not body:
+            raise DocumentError("Table has no locatable cell text")
+        return body
     exporter = getattr(item, "export_to_markdown", None)
     if not callable(exporter):
         return ""
@@ -173,23 +179,32 @@ def _flat_heading_level(block: ParsedBlock) -> ParsedBlock:
     return block
 
 
-def tree_from_document(document: Any) -> ParsedBlock:
+def tree_from_document(document: Any, *, markdown: bool = True) -> ParsedBlock:
     """Copy a Docling document into Kognos's tree.
 
     Parent links are kept when they already nest headings. A flat reading
     order is nested from heading levels instead.
     """
     nodes: list[tuple[str, str, ParsedBlock]] = []
+    parents = {_self_ref(group): _parent_ref(group)
+               for group in getattr(document, "groups", ()) if _self_ref(group)}
     for entry in document.iterate_items():
         item = entry[0] if isinstance(entry, tuple) else entry
         block = block_from_item(item)
         if block is None:
             continue
-        nodes.append((_self_ref(item), _parent_ref(item), block))
+        parent = _parent_ref(item)
+        seen = set()
+        while parent in parents:
+            if parent in seen:
+                raise DocumentError("Cyclic document group")
+            seen.add(parent)
+            parent = parents[parent]
+        nodes.append((_self_ref(item), parent, block))
     if _headings_are_nested(nodes):
         return link_by_parent(nodes)
     return blocks_to_tree(
-        [_flat_heading_level(block) for _ref, _parent, block in nodes]
+        [_flat_heading_level(block) if markdown else block for _ref, _parent, block in nodes]
     )
 
 
@@ -214,7 +229,7 @@ def convert_path(path: Path) -> ParsedBlock:
         raise DocumentError(
             "document conversion returned no document; ingestion indexes nothing"
         )
-    return tree_from_document(document)
+    return tree_from_document(document, markdown=suffix in {".md", ".markdown"})
 
 
 __all__ = [

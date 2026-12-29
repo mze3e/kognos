@@ -26,7 +26,7 @@ def parse_document(source: Path | str, *, document: str | None = None) -> list[P
             raise
         except Exception as exc:
             raise DocumentError("Document conversion failed") from exc
-        passages = chunk(root, document=reference, source=text)
+        passages = chunk(root, document=reference, source=text, suffix=snapshot.suffix)
     if not passages:
         raise DocumentError("No passages could be located in the source")
     return passages
