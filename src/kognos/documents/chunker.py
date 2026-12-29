@@ -88,20 +88,33 @@ class _VisibleHTML(HTMLParser):
         self.source = source
         self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
         self.ranges: list[tuple[int, int]] = []
+        self.headings = []
+        self.open_heading = None
         self.tables = 0
         self.hidden = set()
         self.feed(source)
         self.close()
+        if self.open_heading:
+            raise DocumentError("Unclosed HTML heading")
 
     def source_offset(self) -> int:
         line, column = self.getpos()
         return self.lines[line - 1] + column
 
     def handle_starttag(self, tag, attrs):
+        attributes = dict(attrs)
+        style = re.sub(r"\s+", "", attributes.get("style") or "").lower()
+        if (tag == "noscript" or "hidden" in attributes or "display:none" in style
+                or "visibility:hidden" in style):
+            raise DocumentError("Cannot certify visible offsets for hidden HTML")
         if tag == "table":
             self.tables += 1
         if self.tables and tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
             raise DocumentError("Headings inside tables cannot be scoped safely")
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} and not self.hidden:
+            if self.open_heading:
+                raise DocumentError("Nested HTML heading")
+            self.open_heading = (tag, self.source_offset() + len(self.get_starttag_text()))
         if tag == "template" and tag in self.hidden:
             raise DocumentError("Ambiguous nested HTML templates")
         if tag == "body":
@@ -112,6 +125,11 @@ class _VisibleHTML(HTMLParser):
             self.ranges.append((self.source_offset(), 0))
 
     def handle_endtag(self, tag):
+        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} and not self.hidden:
+            if not self.open_heading or self.open_heading[0] != tag:
+                raise DocumentError("Mismatched HTML heading")
+            self.headings.append((self.open_heading[1], self.source_offset()))
+            self.open_heading = None
         if tag == "table":
             self.tables = max(0, self.tables - 1)
         if tag in {"script", "style", "head", "template"}:
@@ -257,6 +275,8 @@ def _block_spans(root: ParsedBlock, source: str, suffix: str) -> dict[int, tuple
     """
     spans: dict[int, tuple[int, int]] = {}
     cursor = 0
+    expected = _VisibleHTML(source).headings if suffix in {".html", ".htm"} else None
+    heading_spans = []
     view = _SourceView.of(source, suffix)
 
     def walk(node: ParsedBlock) -> None:
@@ -273,12 +293,18 @@ def _block_spans(root: ParsedBlock, source: str, suffix: str) -> dict[int, tuple
                     "a passage was not found in the source text; "
                     "ingestion does not invent a character span and indexes nothing"
                 )
+            if is_heading(node):
+                heading_spans.append(span)
             spans[id(node)] = span
             cursor = span[1]
         for child in node.children:
             walk(child)
 
     walk(root)
+    if expected is not None and (len(expected) != len(heading_spans) or any(
+            not (left <= start < end <= right)
+            for (left, right), (start, end) in zip(expected, heading_spans))):
+        raise DocumentError("HTML headings do not match parsed sections")
     return spans
 
 

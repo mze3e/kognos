@@ -210,3 +210,31 @@ def test_unknown_word_encoding_is_a_document_error(tmp_path):
         archive.writestr("word/document.xml", '<?xml version="1.0" encoding="unknown-encoding"?><a/>')
     with pytest.raises(DocumentError):
         source_text(path)
+
+
+@pytest.mark.parametrize("wrapper", ["ul><li", "details", "dl><dd"])
+@pytest.mark.parametrize("suffix", [".html", ".md"])
+def test_container_cannot_swallow_section(tmp_path, wrapper, suffix):
+    pytest.importorskip("docling")
+    path = tmp_path / ("scope" + suffix)
+    end = "".join(f"</{tag}>" for tag in reversed(wrapper.split("><")))
+    source = f"<h1>Public</h1><{wrapper}><h2>Restricted</h2><p>secret</p>{end}"
+    path.write_text(source)
+    try:
+        passages = parse_document(path)
+    except DocumentError as exc:
+        assert "HTML" in str(exc) or "span" in str(exc)
+        return
+    public, restricted = passages
+    assert "secret" not in public.text
+    assert restricted.locator.section_path[-1] == "Restricted"
+    assert source[slice(*restricted.locator.charspan)] == "Restricted</h2><p>secret"
+
+
+@pytest.mark.parametrize("hidden", ["<noscript>Copy</noscript>", "<p hidden>Copy</p>",
+                                    '<p style="display: none">Copy</p>'])
+def test_hidden_copy_cannot_supply_citation(tmp_path, hidden):
+    path = tmp_path / "hidden.html"
+    path.write_text(hidden + "<p>Copy</p>")
+    with pytest.raises(DocumentError, match="hidden HTML"):
+        parse_document(path)
