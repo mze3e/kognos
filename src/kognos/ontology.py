@@ -167,9 +167,18 @@ def register_ontology_pack(pack: Any) -> OntologyPack:
     return result
 
 
+def _unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("Duplicate ontology field")
+        result[key] = value
+    return result
+
+
 @lru_cache(maxsize=16)
 def _from_bytes(raw):
-    return _pack(json.loads(raw.decode("utf-8")))
+    return _pack(json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields))
 
 
 @lru_cache(maxsize=16)
@@ -227,28 +236,41 @@ def pin_pack(root, pack, expect):
     identity = pack_identity(pack)
     if identity["sha256"] != expect:
         raise ValueError("Ontology hash mismatch")
+    import os
+    from tempfile import NamedTemporaryFile
+    root = Path(root).resolve()
     path = _pin(root)
     with direct_lock(root):
-        if path.exists():
-            if json.loads(path.read_text(encoding="utf-8")) != identity:
-                raise ValueError("A different ontology is already pinned")
-        else:
-            with path.open("x", encoding="utf-8") as stream:
+        _check_ancestors(root, identity)
+        if not path.exists():
+            # Publish a complete inode without overwriting a competing pin.
+            with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as stream:
                 json.dump(identity, stream, sort_keys=True)
+                stream.flush()
+                os.fsync(stream.fileno())
+                os.link(stream.name, path)
     return identity
+
+
+def _check_ancestors(root, identity):
+    for directory in (root, *root.parents):
+        path = _pin(directory)
+        try:
+            pinned = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+        except FileNotFoundError:
+            continue
+        if pinned != identity:
+            raise ValueError("Ontology does not match this vault")
 
 
 def check_note_pack(note, pack):
     root = getattr(note, "_vault_root", None)
-    if root is None:
-        return
-    path = _pin(root)
-    try:
-        pinned = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return
-    if pinned != pack_identity(pack):
-        raise ValueError("Ontology does not match this vault")
+    if root is not None:
+        # Enforce nested pins even when loading the same note via an outer root.
+        location = (Path(root) / note.path).resolve()
+        if not location.is_relative_to(Path(root).resolve()):
+            raise ValueError("Note outside the vault")
+        _check_ancestors(location.parent, pack_identity(pack))
 
 
 def validate_entity(entity: dict[str, Any], pack: OntologyPack | Any, *, note_id: str | None = None) -> ValidationReport:
