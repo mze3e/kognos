@@ -250,3 +250,35 @@ def test_markdown_comparison_is_not_a_hidden_tag(tmp_path):
     path.write_text("# Limits\n\n<span hidden>private</span>")
     with pytest.raises(DocumentError, match="hidden HTML"):
         parse_document(path)
+
+
+@pytest.mark.parametrize("tag", ["<script>", "<style>", "<!--", "<title>", "<textarea>"])
+def test_example_cannot_mask_embedded_section(tmp_path, tag):
+    source = tmp_path / "example.md"
+    source.write_text(f"# Public\n\nUse the `{tag}` tag.\n\n<div>\n<h2>Restricted</h2>\n<p>secret</p>\n</div>")
+    with pytest.raises(DocumentError, match="Embedded HTML"):
+        parse_document(source)
+
+
+@pytest.mark.parametrize("attr", ['aria-hidden="true"', 'style="opacity:0"', 'style="visibility:collapse"'])
+def test_hidden_duplicate_is_refused(tmp_path, attr):
+    source = tmp_path / "hidden.html"
+    source.write_text(f"<p {attr}>Copy</p><p>Copy</p>")
+    with pytest.raises(DocumentError, match="hidden HTML"):
+        parse_document(source)
+
+
+@pytest.mark.parametrize("before, after", [
+    ("<p>This policy is withdrawn. alice@example.org</p>", ""),
+    ("", "<footer>Withdrawn</footer>"),
+])
+def test_visible_qualifier_never_disappears(tmp_path, before, after):
+    pytest.importorskip("docling")
+    source = tmp_path / "qualified.html"
+    source.write_text(before + "<h1>Limits</h1><p>SGD 500</p>" + after)
+    try:
+        passages = parse_document(source)
+    except DocumentError as error:
+        assert "visible HTML" in str(error)
+        return
+    assert "withdrawn" in " ".join(p.text for p in passages).lower()
