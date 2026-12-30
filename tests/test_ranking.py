@@ -19,3 +19,11 @@ def test_damaged_vectors_are_refused():
             score_passages("query", [1], [("", "", blob)])
     with pytest.raises(ValueError):
         score_passages("query", [float("inf")], [])
+
+
+def test_opt_in_migration_quarantines_only_damaged_vectors():
+    valid = ("good", "query", array("f", [1]).tobytes())
+    rows = [valid, ("bad", "query", array("f", [float("nan")]).tobytes()), ("broken", "", b"x")]
+    assert score_passages("query", [1], rows, damaged="lexical") == pytest.approx([1, .4, 0])
+    with pytest.raises(ValueError):
+        score_passages("query", [float("nan")], rows, damaged="lexical")

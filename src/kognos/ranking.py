@@ -12,12 +12,14 @@ def _tokens(text: str) -> set[str]:
 
 
 def score_passages(query: str, vector: Sequence[float],
-                   passages: Iterable[tuple[str, str, bytes | None]]) -> list[float]:
+                   passages: Iterable[tuple[str, str, bytes | None]], *, damaged: str = "raise") -> list[float]:
     """Return one score per supplied passage, without consulting a global index.
 
     Embeddings use native float32 storage. Missing or stale dimensions
     contribute only lexical overlap during a rolling reindex.
     """
+    if damaged not in {"raise", "lexical"}:
+        raise ValueError("Unknown vector damage policy")
     words = _tokens(query)
     norm = hypot(*vector)
     if not isfinite(norm):
@@ -26,7 +28,14 @@ def score_passages(query: str, vector: Sequence[float],
     for title, body, blob in passages:
         row = array("f")
         if blob is not None:
-            row.frombytes(blob)
+            try:
+                row.frombytes(blob)
+                if not all(map(isfinite, row)):
+                    raise ValueError("Non-finite passage embedding")
+            except ValueError:
+                if damaged == "raise":
+                    raise
+                row = array("f")
         lexical = len(words & _tokens(title + " " + body)) / len(words) if words else 0.0
         cosine = 0.0
         if norm and len(row) == len(vector):
