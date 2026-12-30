@@ -229,63 +229,104 @@ def _pin(root):
     return path
 
 
-def _check_children(root, identity):
+def _check_pin(directory, identity):
+    """Refuse a different published pin in ``directory``. An unreadable pin is not an absent one."""
+    try:
+        pinned = json.loads(_pin(directory).read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
+    except (FileNotFoundError, NotADirectoryError):
+        return
+    except OSError as exc:
+        raise ValueError("Unable to verify an ontology pin") from exc
+    if pinned != identity:
+        raise ValueError("Ontology does not match this vault")
+
+
+def _check_ancestors(root, identity):
+    for directory in (root, *root.parents):
+        _check_pin(directory, identity)
+
+
+def _pin_lock(root):
+    return Path(root) / ".kognos" / "locks" / "pin"
+
+
+def _intent(root):
+    return _pin(root).with_name("ontology.pending")
+
+
+def _competing(directory, identity):
+    """Whether a running pin in ``directory`` is about to publish a different pack.
+
+    An intent counts only while its writer holds the lock, so a crashed pin blocks nobody.
+    """
+    from .vault import file_lock_held
+    path = _intent(directory)
+    if path.is_symlink():
+        raise ValueError("Invalid ontology pin location")
+    try:
+        text = path.read_text(encoding="utf-8")
+        return text != json.dumps(identity, sort_keys=True) and file_lock_held(_pin_lock(directory))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError as exc:
+        raise ValueError("Unable to verify an ontology pin") from exc
+
+
+def _nested_vaults(root):
     import os
     def refuse(error):
         raise ValueError("Unable to verify nested vaults") from error
     for directory, children, files in os.walk(root, onerror=refuse, followlinks=False):
         if ".kognos" in children:
-            _check_ancestors(Path(directory), identity)
             children.remove(".kognos")
-
-
-def _tree_lock(root):
-    """Lock the candidate root exclusively and its ancestors for reading."""
-    from contextlib import ExitStack
-    import os
-    with ExitStack() as held:
-        if os.name == "posix":
-            import fcntl
-            for directory in (*reversed(root.parents), root):
-                descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
-                held.callback(os.close, descriptor)
-                fcntl.flock(descriptor, fcntl.LOCK_EX if directory == root else fcntl.LOCK_SH)
-        return held.pop_all()
+            if Path(directory) != root:
+                yield Path(directory)
 
 
 def pin_pack(root, pack, expect):
-    from .writeback import direct_lock
+    """Bind a vault to a pack, unless a parent or a nested vault is bound to another.
+
+    Each pin announces itself in its own ``.kognos`` before it looks at other vaults, so
+    of two conflicting pins at least one sees the other. The nested one gives way and the
+    outer one waits for it, for a limited time. No other directory is ever locked.
+    """
+    import os
+    import time
+    from .vault import file_lock, stage_file
+    from .writeback import LOCK_SECONDS, direct_lock
     if not Path(root).is_dir():
         raise ValueError("Unknown vault")
     identity = pack_identity(pack)
     if identity["sha256"] != expect:
         raise ValueError("Ontology hash mismatch")
-    import os
-    from tempfile import NamedTemporaryFile
     root = Path(root).resolve()
-    path = _pin(root)
-    with _tree_lock(root), direct_lock(root):
-        _check_ancestors(root, identity)
-        _check_children(root, identity)
-        if not path.exists():
-            # Publish a complete inode without overwriting a competing pin.
-            with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as stream:
-                json.dump(identity, stream, sort_keys=True)
-                stream.flush()
-                os.fsync(stream.fileno())
-                os.link(stream.name, path)
-    return identity
-
-
-def _check_ancestors(root, identity):
-    for directory in (root, *root.parents):
-        path = _pin(directory)
+    path, intent = _pin(root), _intent(root)
+    text = json.dumps(identity, sort_keys=True)
+    with file_lock(_pin_lock(root), timeout=LOCK_SECONDS), direct_lock(root):
+        stage_file(intent, text).replace(intent)
         try:
-            pinned = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=_unique_fields)
-        except FileNotFoundError:
-            continue
-        if pinned != identity:
-            raise ValueError("Ontology does not match this vault")
+            # An intent goes only after its pin is published, so look for the intent first.
+            for directory in root.parents:
+                if _competing(directory, identity):
+                    raise ValueError("A parent vault is being bound to a different ontology")
+            _check_ancestors(root, identity)
+            deadline = time.monotonic() + LOCK_SECONDS
+            for directory in _nested_vaults(root):
+                while _competing(directory, identity):
+                    if time.monotonic() >= deadline:
+                        raise ValueError("A nested vault is being bound to a different ontology")
+                    time.sleep(0.02)
+                _check_pin(directory, identity)
+            if not path.exists():
+                # Publish a complete file without overwriting a competing pin.
+                staged = stage_file(path, text)
+                try:
+                    os.link(staged, path)
+                finally:
+                    staged.unlink(missing_ok=True)
+        finally:
+            intent.unlink(missing_ok=True)
+    return identity
 
 
 def check_note_pack(note, pack):

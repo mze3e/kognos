@@ -109,6 +109,10 @@ edited file with the same name, fails. A pin cannot be overwritten by
 this command. Protect the vault metadata directory with operator-only
 write access. Unpinned vaults retain their previous behavior.
 
+A parent and a nested vault cannot be pinned to different definitions, even
+by two commands at once. Pinning locks only files in the vault's own
+`.kognos` directory, and gives up after a limited wait.
+
 ```python
 from kognos import EntityRegistry, IngestionPipeline, ReviewQueue, load_ontology_pack
 from kognos.vault import load_note

@@ -1,4 +1,8 @@
 import json
+import os
+import subprocess
+import sys
+import threading
 from dataclasses import FrozenInstanceError
 from types import SimpleNamespace
 
@@ -110,3 +114,144 @@ def test_parent_cannot_invalidate_existing_nested_pin(tmp_path):
         pin(tmp_path, b)
     assert not (tmp_path / ".kognos" / "ontology.json").exists()
     assert pin(tmp_path, a) == pin(sub, a)
+
+
+def _pins():
+    a = {"name": "local.people", "entity_types": ["Person"]}
+    b = {**a, "entity_types": ["Person", "Other"]}
+    return [(pack, ontology.pack_identity(pack)["sha256"]) for pack in (a, b)]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs flock")
+def test_pin_ignores_locks_outside_the_vaults(tmp_path):
+    """Any account can lock / or a shared parent, and must not stop a pin by it."""
+    import fcntl
+    sub = tmp_path / "shared" / "vault"
+    sub.mkdir(parents=True)
+    (pack, digest), _ = _pins()
+    held = [os.open(directory, os.O_RDONLY) for directory in (tmp_path, sub.parent, sub)]
+    try:
+        for descriptor in held:
+            fcntl.flock(descriptor, fcntl.LOCK_EX)
+        script = "import sys,json; from kognos import ontology; ontology.pin_pack(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3])"
+        subprocess.run([sys.executable, "-c", script, str(sub), json.dumps(pack), digest], check=True, timeout=20)
+    finally:
+        for descriptor in held:
+            os.close(descriptor)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="needs POSIX modes")
+def test_pin_below_a_parent_that_cannot_be_listed(tmp_path):
+    parent = tmp_path / "srv"
+    sub = parent / "vault"
+    sub.mkdir(parents=True)
+    (pack, digest), _ = _pins()
+    program = [sys.executable, "-c", (
+        "import os, sys, json\n"
+        "from kognos import ontology\n"
+        "import kognos.vault, kognos.writeback\n"
+        "if os.getuid() == 0: os.setgid(65534); os.setuid(65534)\n"
+        "try: os.listdir(sys.argv[4]); sys.exit(3)\n"
+        "except PermissionError: pass\n"
+        "ontology.pin_pack(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3])\n"), str(sub), json.dumps(pack), digest, str(parent)]
+    modes = {}
+    for directory in (tmp_path, *tmp_path.parents):
+        if os.stat(directory).st_uid == os.getuid() and not os.stat(directory).st_mode & 0o001:
+            modes[directory] = os.stat(directory).st_mode
+            os.chmod(directory, modes[directory] | 0o001)
+    try:
+        sub.chmod(0o777)
+        parent.chmod(0o111 if os.getuid() else 0o711)
+        subprocess.run(program, check=True, timeout=20)
+    finally:
+        parent.chmod(0o755)
+        for directory, mode in modes.items():
+            os.chmod(directory, mode)
+    assert (sub / ".kognos/ontology.json").exists()
+
+
+def test_unreadable_parent_pin_is_not_taken_as_absent(tmp_path, monkeypatch):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (a, first), (b, second) = _pins()
+    ontology.pin_pack(tmp_path, a, first)
+    read = type(tmp_path).read_text
+    def refused(self, *args, **kwargs):
+        if self == tmp_path / ".kognos/ontology.json":
+            raise PermissionError(str(self))
+        return read(self, *args, **kwargs)
+    monkeypatch.setattr(type(tmp_path), "read_text", refused)
+    with pytest.raises(ValueError, match="Unable to verify"):
+        ontology.pin_pack(sub, a, first)
+    assert not (sub / ".kognos/ontology.json").exists()
+
+
+def test_crashed_pin_leaves_nothing_that_blocks(tmp_path):
+    sub = tmp_path / "sub"
+    sub.mkdir()
+    (a, first), (b, second) = _pins()
+    program = ("import os, sys, json\nfrom kognos import ontology\n"
+               "os.link = lambda *a, **k: os._exit(9)\n"
+               "ontology.pin_pack(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3])")
+    for crashed, other in ((tmp_path, sub), (sub, tmp_path)):
+        run = subprocess.run([sys.executable, "-c", program, str(crashed), json.dumps(b), second], timeout=20)
+        assert run.returncode == 9 and (crashed / ".kognos/ontology.pending").exists()
+        assert not (crashed / ".kognos/ontology.json").exists()
+        ontology.pin_pack(other, a, first)
+        (other / ".kognos/ontology.json").unlink()
+
+
+@pytest.mark.parametrize("round", range(8))
+def test_parallel_conflicting_pins_leave_one_and_only_one(tmp_path, round):
+    vaults = [tmp_path, tmp_path / "x" / "sub"]
+    vaults[1].mkdir(parents=True)
+    pins = _pins()
+    program = ("import sys, json, time\nfrom kognos import ontology\nimport kognos.vault, kognos.writeback\n"
+               "print('ready', flush=True); sys.stdin.readline()\n"
+               "try: ontology.pin_pack(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3])\n"
+               "except ValueError: sys.exit(4)")
+    running = [subprocess.Popen([sys.executable, "-c", program, str(vault), json.dumps(pack), digest],
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
+               for vault, (pack, digest) in zip(vaults, pins)]
+    for process in running:
+        assert process.stdout.readline() == "ready\n"
+    for process in running:
+        process.stdin.write("\n")
+        process.stdin.flush()
+    codes = [process.wait(timeout=30) for process in running]
+    for process in running:
+        process.stdin.close()
+        process.stdout.close()
+    assert sorted(codes) == [0, 4]
+    assert [(vault / ".kognos/ontology.json").exists() for vault in vaults] == [code == 0 for code in codes]
+
+
+@pytest.mark.parametrize("paused, other", [("x/sub", "."), (".", "x/sub")])
+def test_pins_that_overlap_between_check_and_publish_never_both_land(tmp_path, monkeypatch, paused, other):
+    """Drive the interleaving itself: one pin has checked and not yet published when the other starts."""
+    (tmp_path / "x/sub").mkdir(parents=True)
+    pins = _pins()
+    checked, resume, link = threading.Event(), threading.Event(), os.link
+    outcome = {}
+    def pause(source, target):
+        if (tmp_path / paused).resolve() / ".kognos/ontology.json" == target:
+            checked.set()
+            assert resume.wait(20)
+        return link(source, target)
+    monkeypatch.setattr(os, "link", pause)
+    def pin(where, chosen):
+        try:
+            outcome[where] = ontology.pin_pack(tmp_path / where, *chosen)
+        except ValueError as exc:
+            outcome[where] = exc
+    first = threading.Thread(target=pin, args=(paused, pins[0]))
+    first.start()
+    assert checked.wait(20)
+    second = threading.Thread(target=pin, args=(other, pins[1]))
+    second.start()
+    second.join(0.5)
+    resume.set()
+    first.join(20)
+    second.join(20)
+    assert isinstance(outcome[paused], dict) and isinstance(outcome[other], ValueError)
+    assert not (tmp_path / other / ".kognos/ontology.json").exists()

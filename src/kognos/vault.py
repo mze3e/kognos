@@ -430,6 +430,27 @@ def file_lock(path: Path, timeout: float | None = None):
                 msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
 
 
+def file_lock_held(path: Path) -> bool:
+    """Whether some process holds ``file_lock(path)`` now. Never waits, and creates nothing."""
+    with path.open("rb" if fcntl else "r+b") as stream:
+        try:
+            if fcntl:
+                # Shared, so that two processes that only look do not see each other.
+                fcntl.flock(stream, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                fcntl.flock(stream, fcntl.LOCK_UN)
+            else:
+                msvcrt.locking(stream.fileno(), msvcrt.LK_NBLCK, 1)
+                stream.seek(0)
+                msvcrt.locking(stream.fileno(), msvcrt.LK_UNLCK, 1)
+        except BlockingIOError:
+            return True
+        except PermissionError:
+            if fcntl:
+                raise
+            return True
+    return False
+
+
 def write_new_file(path: Path, text: str) -> None:
     """Create ``path`` with ``text``; never overwrite, never leave a partial file."""
     temporary = stage_file(path, text)
