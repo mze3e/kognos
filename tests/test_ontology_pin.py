@@ -96,3 +96,17 @@ def test_pack_name_collisions_and_allowed_values(monkeypatch):
     monkeypatch.setitem(ontology._REGISTRY, pack.name, pack)
     with pytest.raises(ValueError, match="Duplicate"):
         ontology.load_ontology_pack(pack.name)
+
+
+def test_parent_cannot_invalidate_existing_nested_pin(tmp_path):
+    sub = tmp_path / "deep" / "sub"
+    sub.mkdir(parents=True)
+    a = {"name": "local.people", "entity_types": ["Person"]}
+    b = {**a, "entity_types": ["Person", "Other"]}
+    def pin(root, pack):
+        return ontology.pin_pack(root, pack, ontology.pack_identity(pack)["sha256"])
+    pin(sub, a)
+    with pytest.raises(ValueError, match="does not match"):
+        pin(tmp_path, b)
+    assert not (tmp_path / ".kognos" / "ontology.json").exists()
+    assert pin(tmp_path, a) == pin(sub, a)

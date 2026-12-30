@@ -229,6 +229,30 @@ def _pin(root):
     return path
 
 
+def _check_children(root, identity):
+    import os
+    def refuse(error):
+        raise ValueError("Unable to verify nested vaults") from error
+    for directory, children, files in os.walk(root, onerror=refuse, followlinks=False):
+        if ".kognos" in children:
+            _check_ancestors(Path(directory), identity)
+            children.remove(".kognos")
+
+
+def _tree_lock(root):
+    """Lock the candidate root exclusively and its ancestors for reading."""
+    from contextlib import ExitStack
+    import os
+    with ExitStack() as held:
+        if os.name == "posix":
+            import fcntl
+            for directory in (*reversed(root.parents), root):
+                descriptor = os.open(directory, os.O_RDONLY | os.O_DIRECTORY)
+                held.callback(os.close, descriptor)
+                fcntl.flock(descriptor, fcntl.LOCK_EX if directory == root else fcntl.LOCK_SH)
+        return held.pop_all()
+
+
 def pin_pack(root, pack, expect):
     from .writeback import direct_lock
     if not Path(root).is_dir():
@@ -240,8 +264,9 @@ def pin_pack(root, pack, expect):
     from tempfile import NamedTemporaryFile
     root = Path(root).resolve()
     path = _pin(root)
-    with direct_lock(root):
+    with _tree_lock(root), direct_lock(root):
         _check_ancestors(root, identity)
+        _check_children(root, identity)
         if not path.exists():
             # Publish a complete inode without overwriting a competing pin.
             with NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8") as stream:
