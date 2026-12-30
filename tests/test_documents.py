@@ -329,3 +329,22 @@ def test_alt_is_located_in_order_and_cannot_introduce_heading(tmp_path):
     path.write_text('<h1>Guide</h1><img alt="&lt;h2&gt;Example&lt;/h2&gt;">')
     only, = parse_document(path)
     assert "<h2>Example</h2>" in only.text
+
+
+@pytest.mark.parametrize("icon", ["", '<i aria-hidden="true"></i>', '<span style="opacity:1"></span>'])
+def test_full_page_metadata_not_a_body_citation(tmp_path, icon):
+    pytest.importorskip("docling")
+    path = tmp_path / "full.html"
+    raw = '<html><head><title>A</title></head><body><h1>A</h1>' + icon + '<p>t</p></body></html>'
+    path.write_text(raw)
+    only, = parse_document(path)
+    assert only.text.split() == ["A", "t"]
+    assert only.locator.charspan == (raw.index("A</h1>"), raw.index("t</p>") + 1)
+
+
+def test_footer_context_covers_all_sections(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "footer.html"
+    path.write_text("<h1>A</h1><p>Public</p><h1>B</h1><p>More</p><footer>RESTRICTED</footer>")
+    first, second = parse_document(path)
+    assert first.document_context == second.document_context == ("RESTRICTED",)
