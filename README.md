@@ -162,3 +162,15 @@ Document citations use character offsets into the original UTF-8 text,
 including both characters in CRLF. Headings inside HTML tables are refused
 because flattening them could merge sections with different access rules.
 Markdown tables are unsupported. Word offsets refer to the extracted text.
+
+A page title, classification metadata, page headers and footers, and Word
+document properties, headers, footers and notes are returned as
+`document_context` on every passage. They have no body offsets. Treat any
+handling mark or identity in them as a floor for the whole document.
+
+The HTML parser is not a browser. It accepts a short list of CSS
+declarations that keep text readable on any element, in attributes and in
+`<style>`, and refuses the document otherwise. External stylesheets, white
+or very small text, off-page positions, embedded media and text inside SVG
+drawings are refused. Scripts are not run. An SVG title is kept as its
+description. Word text that is hidden, white or under 4 points is refused.
