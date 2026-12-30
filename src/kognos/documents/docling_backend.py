@@ -208,7 +208,11 @@ def tree_from_document(document: Any, *, markdown: bool = True, html: bool = Fal
                     for ref in group.children:
                         parts.append(_text_of(ref.resolve(document)))
                         consumed.add(ref.cref)
-            heading = " ".join(filter(None, parts))
+            heading = ""
+            for part in filter(None, parts):
+                if heading and part[0] not in ".,:;!?)]}" and heading[-1] not in "([{":
+                    heading += " "
+                heading += part
             if not heading:
                 raise DocumentError("Cannot recover the heading boundary")
             block = ParsedBlock(text=heading, label=label, level=_level_of(item, label),
