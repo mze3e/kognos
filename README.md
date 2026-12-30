@@ -174,3 +174,24 @@ declarations that keep text readable on any element, in attributes and in
 or very small text, off-page positions, embedded media and text inside SVG
 drawings are refused. Scripts are not run. An SVG title is kept as its
 description. Word text that is hidden, white or under 4 points is refused.
+
+### Offline passage snapshots
+
+Use `kognos.passage_store.PassageStore(path, model, dimension)` to build a
+new local SQLite file from a trusted, consistent sequence of
+`(title, body, float32_bytes_or_None)` tuples. Supply a fresh destination on a
+filesystem with hard links. Build returns the number of inputs including
+duplicates. A failed build never replaces the current generation.
+
+Call `score(query, vector, keys)` with `passage_key(*row)` for each
+already selected row, in order. The result has one score per key. Repeated
+keys keep their positions. A missing key or different model requires a new
+generation. For existing NumPy applications, install NumPy and select
+`numpy_compat=True` to retain batch reduction order.
+
+The snapshot contains plaintext and embeddings. Use the same storage
+controls and retention policy as the source. Switch readers only after
+parity checks. Keep the previous file for rollback only as long as policy
+permits, and retire obsolete generations when a source must be erased.
+The owner still controls authorization, updates and citations. No live
+replication, deletion propagation or power-loss durability is implied.
