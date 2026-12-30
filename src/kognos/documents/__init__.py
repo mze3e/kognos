@@ -22,7 +22,9 @@ def parse_document(source: Path | str, *, document: str | None = None) -> list[P
         text = source_text(snapshot)
         if snapshot.suffix in {".md", ".markdown", ".htm", ".html"}:
             from .chunker import _VisibleHTML
-            _VisibleHTML(text, markdown=snapshot.suffix in {".md", ".markdown"})
+            view = _VisibleHTML(text, markdown=snapshot.suffix in {".md", ".markdown"})
+            if view.images:
+                snapshot.write_bytes(view.conversion_source().encode("utf-8"))
         try:
             root = convert_path(snapshot)
         except DocumentError:
