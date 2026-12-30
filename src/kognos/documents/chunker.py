@@ -16,6 +16,7 @@ from dataclasses import dataclass
 
 from .errors import DocumentError
 from kognos.documents.locator import SectionLocator
+from kognos.documents.style import check_declarations, check_stylesheet, light_background, readable_text_color
 from kognos.documents.tree import ParsedBlock, is_heading
 
 
@@ -120,6 +121,14 @@ def _markdown_masks(source: str):
     return masked, literal, syntax
 
 
+_HEADINGS = frozenset({"h1", "h2", "h3", "h4", "h5", "h6"})
+#: Elements whose text a browser replaces, collapses or does not show.
+_UNSUPPORTED = frozenset({"noscript", "datalist", "canvas", "audio", "video", "object", "iframe",
+                          "frameset", "noframes", "rp", "applet", "embed", "marquee"})
+#: Metadata a page declares about itself. Its text decides sensitivity, not a citation.
+_LABEL_META = re.compile(r"classif|sensitiv|confidential|rights|protective|title|description|keywords|subject", re.I)
+
+
 class _VisibleHTML(HTMLParser):
     """Collect raw text ranges, excluding attributes, comments and scripts."""
 
@@ -137,6 +146,10 @@ class _VisibleHTML(HTMLParser):
         self.open_heading = None
         self.tables = 0
         self.hidden = set()
+        self.context: list[str] = []
+        self.title = None
+        self.svg = None
+        self.css: list[str] = []
         if markdown:
             source, _, _ = _markdown_masks(source)
             if re.search(r"<(?:h[1-6]|template)(?=[\s/>])", source, re.I):
@@ -145,6 +158,8 @@ class _VisibleHTML(HTMLParser):
         self.close()
         if self.qualifier_start:
             raise DocumentError("Unclosed document qualifier")
+        if self.title or self.svg or "style" in self.hidden:
+            raise DocumentError("Unclosed HTML title, image or stylesheet")
         if self.open_heading:
             raise DocumentError("Unclosed HTML heading")
 
@@ -170,9 +185,11 @@ class _VisibleHTML(HTMLParser):
             if html.unescape(match[group]) != value:
                 raise DocumentError("Ambiguous HTML image description")
             alt = (self.source_offset() + match.start(group), len(match[group]))
-        if alt and alt[1]:
+        described = bool(alt and alt[1])
+        if described:
             self.ranges.extend([(alt[0], 0), alt, (sum(alt), 0)])
-            self.images.append((self.source_offset(), len(tag), dict(attrs)["alt"]))
+        # Without a description Docling still moves the caption out of its section.
+        self.images.append((self.source_offset(), len(tag), dict(attrs)["alt"] if described else ""))
 
     def conversion_source(self):
         """Keep descriptions in place instead of Docling's deferred captions."""
@@ -185,36 +202,80 @@ class _VisibleHTML(HTMLParser):
             cursor = start + length
         return "".join(parts) + self.source[cursor:]
 
+    def _check_visibility(self, tag, attrs):
+        """Refuse what may hide text. Only markup known to leave text readable passes."""
+        attributes = dict(attrs)
+        if len(attributes) != len(attrs):
+            raise DocumentError(f"Ambiguous repeated attribute on <{tag}>")
+        after = self.source_offset() + len(self.get_starttag_text())
+        empty_icon = tag in {"i", "span"} and self.source.startswith(f"</{tag}>", after)
+        if (tag in _UNSUPPORTED or "hidden" in attributes or "popover" in attributes
+                or tag == "dialog" and "open" not in attributes
+                or ((attributes.get("aria-hidden") or "").strip().lower() == "true"
+                    and not empty_icon and tag != "svg")):
+            raise DocumentError(f"Cannot certify visible offsets for hidden HTML: <{tag}>")
+        rel = (attributes.get("rel") or "").lower().split()
+        if tag == "link" and "stylesheet" in rel:
+            raise DocumentError("Cannot certify visible offsets for hidden HTML: external stylesheet")
+        if "style" in attributes:
+            check_declarations(attributes["style"] or "")
+        for name in ("color", "text", "link", "vlink", "alink"):
+            if name in attributes and tag in {"font", "body", "basefont"} and not readable_text_color(
+                    (attributes[name] or "").strip().lower()):
+                raise DocumentError("Cannot certify visible offsets for hidden HTML: text color")
+        if "bgcolor" in attributes and not light_background((attributes["bgcolor"] or "").strip().lower()):
+            raise DocumentError("Cannot certify visible offsets for hidden HTML: background color")
+        if tag in {"font", "basefont"} and not re.fullmatch(r"\+?[1-7]", attributes.get("size") or "3"):
+            raise DocumentError("Cannot certify visible offsets for hidden HTML: font size")
+
+    def _svg_start(self, tag, attrs):
+        """An inline drawing keeps its title as a description and may hold no other text."""
+        if tag == "svg":
+            raise DocumentError("Nested SVG drawings are unsupported")
+        if tag == "title":
+            if self.svg["title"] is not None:
+                raise DocumentError("Ambiguous SVG title")
+            self.svg["open"] = self.source_offset() + len(self.get_starttag_text())
+        elif tag in {"text", "tspan", "textpath", "foreignobject", "style", "script", "switch", "desc", "metadata"}:
+            raise DocumentError(f"SVG <{tag}> is unsupported; its text cannot be located safely")
+
     def handle_starttag(self, tag, attrs):
-        if self.markdown and tag in {"h1", "h2", "h3", "h4", "h5", "h6", "template"}:
+        if self.markdown and tag in _HEADINGS | {"template"}:
             raise DocumentError("Embedded HTML boundaries are unsupported in Markdown")
         attributes = dict(attrs)
-        style = re.sub(r"\s+", "", attributes.get("style") or "").lower()
-        if tag == "title" and "head" in self.hidden and not self.markdown:
-            title = re.match(r"<title\s*>[^<]*</title\s*>", self.source[self.source_offset():], re.I)
-            if not title:
-                raise DocumentError("Ambiguous metadata title")
-            self.images.append((self.source_offset(), title.end(), ""))
+        if self.svg:
+            return self._svg_start(tag, attrs)
+        if self.title:
+            raise DocumentError("Ambiguous metadata title")
+        if not self.hidden & {"template", "script", "style"}:
+            self._check_visibility(tag, attrs)
+        if tag == "svg":
+            if self.markdown:
+                raise DocumentError("SVG drawings are unsupported in Markdown")
+            if not self.hidden:
+                self.svg = {"start": self.source_offset(), "title": None, "open": None}
+            return
+        if tag == "title" and not self.hidden & {"template"}:
+            if self.markdown or self.hidden == set() and any(size for _, size in self.ranges):
+                raise DocumentError("A page title after body text is unsupported")
+            # The title names the page for people and says how to handle it.
+            # Keep it as context for every section, outside the body offsets.
+            self.title = (self.source_offset(), self.source_offset() + len(self.get_starttag_text()))
+        if tag == "meta" and not self.markdown:
+            label = attributes.get("name") or attributes.get("property") or attributes.get("http-equiv") or ""
+            if _LABEL_META.search(label) and (attributes.get("content") or "").strip():
+                self.context.append(" ".join(attributes["content"].split()))
         if tag in {"footer", "header"} and not self.hidden and not self.markdown:
             if self.qualifier_start:
                 raise DocumentError("Nested document qualifiers")
             self.qualifier_start = (tag, self.source_offset() + len(self.get_starttag_text()))
-        empty_icon = tag in {"i", "span"} and self.source.startswith(
-            f"</{tag}>", self.source_offset() + len(self.get_starttag_text()))
-        style = re.sub(r"(?:^|;)opacity:1(?:\.0+)?(?=;|$)", ";", style)
-        if (tag == "noscript" or "hidden" in attributes or "display:none" in style
-                or "visibility:hidden" in style or "visibility:collapse" in style
-                or ((attributes.get("aria-hidden") or "").strip().lower() == "true" and not empty_icon)
-                or "opacity:" in style or "clip:" in style or "clip-path:" in style
-                or re.search(r"(?:left|top|text-indent):-", style)):
-            raise DocumentError("Cannot certify visible offsets for hidden HTML")
         if tag == "img" and not self.hidden and not self.markdown:
             self._image(attrs)
         if tag == "table":
             self.tables += 1
-        if self.tables and tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
+        if self.tables and tag in _HEADINGS:
             raise DocumentError("Headings inside tables cannot be scoped safely")
-        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} and not self.hidden:
+        if tag in _HEADINGS and not self.hidden:
             if self.open_heading:
                 raise DocumentError("Nested HTML heading")
             self.open_heading = (tag, self.source_offset() + len(self.get_starttag_text()))
@@ -227,24 +288,65 @@ class _VisibleHTML(HTMLParser):
         elif tag in {"br", "td", "th", "tr", "p", "div", "li"} and not self.hidden:
             self.ranges.append((self.source_offset(), 0))
 
+    def handle_startendtag(self, tag, attrs):
+        if self.svg or tag == "svg":
+            if tag in {"svg", "title"}:
+                raise DocumentError("Empty SVG elements are unsupported")
+            return self._svg_start(tag, attrs)
+        super().handle_startendtag(tag, attrs)
+
+    def _svg_end(self, tag):
+        if tag == "title":
+            if self.svg["open"] is None:
+                raise DocumentError("Ambiguous SVG title")
+            self.svg["title"] = (self.svg["open"], self.source_offset())
+            self.svg["open"] = None
+        elif tag == "svg":
+            if self.svg["open"] is not None:
+                raise DocumentError("Ambiguous SVG title")
+            end = self.source.index(">", self.source_offset()) + 1
+            left, right = self.svg["title"] or (self.source_offset(),) * 2
+            description = html.unescape(self.source[left:right]).strip()
+            if description:
+                self.ranges.extend([(left, 0), (left, right - left), (right, 0)])
+            self.images.append((self.svg["start"], end - self.svg["start"], description))
+            self.svg = None
+
     def handle_endtag(self, tag):
+        if self.svg:
+            return self._svg_end(tag)
+        if tag == "title" and self.title:
+            start, opened = self.title
+            text = " ".join(html.unescape(self.source[opened:self.source_offset()]).split())
+            if text:
+                self.context.append(text)
+            self.images.append((start, self.source.index(">", self.source_offset()) + 1 - start, ""))
+            self.title = None
         if tag in {"footer", "header"} and not self.hidden and not self.markdown:
             if not self.qualifier_start or self.qualifier_start[0] != tag:
                 raise DocumentError("Ambiguous document qualifier")
             self.qualifiers.append((self.qualifier_start[1], self.source_offset()))
             self.qualifier_start = None
-        if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} and not self.hidden:
+        if tag in _HEADINGS and not self.hidden:
             if not self.open_heading or self.open_heading[0] != tag:
                 raise DocumentError("Mismatched HTML heading")
             self.headings.append((self.open_heading[1], self.source_offset()))
             self.open_heading = None
         if tag == "table":
             self.tables = max(0, self.tables - 1)
+        if tag == "style" and tag in self.hidden:
+            check_stylesheet("".join(self.css))
+            self.css.clear()
         if tag in {"script", "style", "head", "template"}:
             self.hidden.discard(tag)
 
     def handle_data(self, data):
-        if not self.hidden:
+        if "style" in self.hidden:
+            self.css.append(data)
+        elif self.svg:
+            if self.svg["open"] is None and data.strip():
+                raise DocumentError("SVG text is unsupported; it cannot be located safely")
+        elif not self.hidden and not self.title:
             self.ranges.append((self.source_offset(), len(data)))
 
     def handle_entityref(self, name):
@@ -495,8 +597,10 @@ def chunk(
         from dataclasses import replace
         view = _SourceView.of(source, suffix)
         visible = view.text
-        qualifiers = tuple(visible[bisect.bisect_left(view.starts, a):bisect.bisect_left(view.starts, b)].strip()
-                           for a, b in _VisibleHTML(source).qualifiers)
+        page = _VisibleHTML(source)
+        qualifiers = tuple(page.context) + tuple(
+            visible[bisect.bisect_left(view.starts, a):bisect.bisect_left(view.starts, b)].strip()
+            for a, b in page.qualifiers)
         if qualifiers:
             passages = [replace(p, document_context=qualifiers) for p in passages]
         retained = "".join(p.text for p in passages)
