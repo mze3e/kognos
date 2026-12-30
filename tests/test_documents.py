@@ -282,3 +282,28 @@ def test_visible_qualifier_never_disappears(tmp_path, before, after):
         assert "visible HTML" in str(error)
         return
     assert "withdrawn" in " ".join(p.text for p in passages).lower()
+
+
+@pytest.mark.parametrize("body, expected", [
+    ("use foo_bar and x_y here", "use foo_bar and x_y here"),
+    ("> q1\n> q2", "q1 q2"),
+    ("[see [1]](url)", "see [1]"),
+    ("```html\n<h2>Demo</h2>\n```", "<h2>Demo</h2>"),
+    ("Use `<h2>Demo</h2>`", "<h2>Demo</h2>"),
+    ("```text\n**x** &amp;\n```", "**x** &amp;"),
+    ("## API **v2**.\n\nDetails", "API v2."),
+])
+def test_literal_markdown_and_punctuation(tmp_path, body, expected):
+    pytest.importorskip("docling")
+    path = tmp_path / "guide.md"
+    path.write_text("# Guide\n\n" + body)
+    assert expected in parse_document(path)[-1].text
+
+
+def test_code_info_cannot_supply_citation(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "code.md"
+    raw = "```text\ntext\n```"
+    path.write_text(raw)
+    passage, = parse_document(path)
+    assert passage.locator.charspan == (8, 12)
