@@ -19,7 +19,7 @@ HIDING = [
     "margin-left:-9999px", "margin-left:9999px", "margin:0 0 0 -500px", "text-indent:-9999px",
     "text-indent:9999px", "padding-left:5000%", "transform:scale(0)", "clip:rect(0,0,0,0)",
     "clip-path:inset(100%)", "filter:opacity(0)", "mask:none", "letter-spacing:-1em", "z-index:-1",
-    "content:'x'", "font-family:url(blank)", "color", "/* open", "a{b:c}",
+    "content:'x'", "font-family:url(blank)", "font-family:--blank", "background:rgb(999, 999, 0)", "width:5", "visibility", "color", "/* open", "a{b:c}",
 ]
 READABLE = [
     "", ";", "text-align:center; font-weight:bold", "opacity:1", "opacity:1.0", "color:#333", "color:rgb(10, 20, 30)",
@@ -27,6 +27,7 @@ READABLE = [
     "margin:1em 0 2px", "padding:10px 5%", "font-size:12pt", "font-size:large", "line-height:1.5",
     "border:1px solid #ccc", "width:100%", "max-width:800px", "display:table-cell", "font-family:'Open Sans', serif",
     "/* note */ color:navy", "page-break-after:always", "overflow:auto", "visibility:visible",
+    "text-decoration:underline", "text-decoration:none", "orphans:2;widows:2",
 ]
 
 
@@ -54,6 +55,7 @@ def test_common_readable_style_is_accepted(style):
 @pytest.mark.parametrize("sheet", [
     "@import url(x.css);", "@font-face { font-family: Blank }", "@media print { p { display:none } }",
     "p { color:navy", "} p { display:none }", "p { a { display:none } }", "<!-- p { color:navy } -->",
+    r".a\62 { color:navy }", "<!-- p { color:navy }",
 ])
 def test_unreadable_stylesheet_is_refused(sheet):
     with pytest.raises(DocumentError, match="hidden HTML"):
