@@ -93,6 +93,14 @@ class _VisibleHTML(HTMLParser):
         self.open_heading = None
         self.tables = 0
         self.hidden = set()
+        if markdown:
+            # Raw-text HTML states (including an unclosed comment) cannot
+            # swallow later boundaries. Reject ambiguous literal headings too.
+            if re.search(r"<(?:h[1-6]|template)(?=[\s/>])", source, re.I):
+                raise DocumentError("Embedded HTML boundaries are unsupported in Markdown")
+            # Do not let examples change the HTML tokenizer state. Keep line
+            # lengths stable for diagnostics and leave citation input intact.
+            source = re.sub(r"`+[^`\n]*`+", lambda m: " " * len(m[0]), source)
         self.feed(source)
         self.close()
         if self.open_heading:
@@ -108,7 +116,9 @@ class _VisibleHTML(HTMLParser):
         attributes = dict(attrs)
         style = re.sub(r"\s+", "", attributes.get("style") or "").lower()
         if (tag == "noscript" or "hidden" in attributes or "display:none" in style
-                or "visibility:hidden" in style):
+                or "visibility:hidden" in style or "visibility:collapse" in style
+                or (attributes.get("aria-hidden") or "").strip().lower() == "true"
+                or "opacity:" in style):
             raise DocumentError("Cannot certify visible offsets for hidden HTML")
         if tag == "table":
             self.tables += 1
@@ -366,6 +376,13 @@ def chunk(
                 emit(child, path + (child.text.strip(),), child.level)
 
     emit(root, (), None)
+    if source is not None and suffix in {".htm", ".html"}:
+        # Docling may classify a withdrawal notice as furniture. A missing
+        # qualifier can change the meaning or sensitivity of all later text.
+        visible = _SourceView.of(source, suffix).text
+        retained = "".join(p.text for p in passages)
+        if "".join(visible.split()) != "".join(retained.split()):
+            raise DocumentError("Conversion did not preserve all visible HTML text")
     return passages
 
 
