@@ -3,52 +3,56 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass, field, is_dataclass
 from importlib.metadata import entry_points
+from functools import lru_cache
+import hashlib
 import json
+from threading import RLock
 from pathlib import Path
 import re
-from typing import Any
+from types import MappingProxyType
+from typing import Any, Sequence
 
 from .models import CLASSIFICATIONS, classification_rank, VaultNote
 
 
-@dataclass
+@dataclass(frozen=True)
 class PropertyShape:
     path: str
     datatype: str | None = None
     required: bool = False
-    allowed_values: list[Any] | None = None
+    allowed_values: Sequence[Any] | None = None
     min_count: int = 0
     max_count: int | None = None
     pattern: str | None = None
 
 
-@dataclass
+@dataclass(frozen=True)
 class ShaclShape:
     shape_id: str
     target_class: str
-    properties: list[PropertyShape] = field(default_factory=list)
+    properties: Sequence[PropertyShape] = field(default_factory=tuple)
     classification_floor: str = "public"
 
 
-@dataclass
+@dataclass(frozen=True)
 class EntityType:
     name: str
     classification_floor: str = "public"
 
 
-@dataclass
+@dataclass(frozen=True)
 class RelationType:
     name: str
-    source_classes: list[str] = field(default_factory=list)
-    target_classes: list[str] = field(default_factory=list)
+    source_classes: Sequence[str] = field(default_factory=tuple)
+    target_classes: Sequence[str] = field(default_factory=tuple)
 
 
-@dataclass
+@dataclass(frozen=True)
 class OntologyPack:
     name: str
-    entity_types: list[EntityType]
-    relations: list[RelationType] = field(default_factory=list)
-    shapes: list[ShaclShape] = field(default_factory=list)
+    entity_types: Sequence[EntityType]
+    relations: Sequence[RelationType] = field(default_factory=tuple)
+    shapes: Sequence[ShaclShape] = field(default_factory=tuple)
     version: str | None = None
 
 
@@ -72,21 +76,41 @@ class ValidationReport:
         self.violations.append(ValidationViolation(shape_id, path, "Violation", message, entity_id, note_id))
 
 
+class _Loaded(OntologyPack):
+    """Validated snapshot. No mutable containers from the source are retained."""
+
+
+def _property(data):
+    item = PropertyShape(**data)
+    if item.allowed_values is None:
+        return item
+    values = item.allowed_values
+    if not isinstance(values, (list, tuple, set)) or any(
+            type(value) not in (str, int, float, bool, type(None)) for value in values):
+        raise ValueError("Expected scalar allowed values")
+    if isinstance(values, set):
+        values = sorted(values, key=repr)
+    return PropertyShape(**{**data, "allowed_values": tuple(values)})
+
+
 def _pack(data: Any) -> OntologyPack:
     if is_dataclass(data):
         data = asdict(data)
     if not isinstance(data, dict):
         raise ValueError("Ontology pack must be an object")
     try:
-        pack = OntologyPack(
+        pack = _Loaded(
             name=data["name"],
             version=data.get("version"),
-            entity_types=[EntityType(**x) if isinstance(x, dict) else EntityType(x) for x in data["entity_types"]],
-            relations=[RelationType(**x) for x in data.get("relations", [])],
-            shapes=[ShaclShape(shape_id=x["shape_id"], target_class=x["target_class"], properties=[PropertyShape(**p) for p in x.get("properties", [])], classification_floor=x.get("classification_floor", "public")) for x in data.get("shapes", [])],
+            entity_types=tuple(EntityType(**x) if isinstance(x, dict) else EntityType(x) for x in data["entity_types"]),
+            relations=tuple(RelationType(**{**x, "source_classes": tuple(x.get("source_classes", ())),
+                "target_classes": tuple(x.get("target_classes", ()))}) for x in data.get("relations", [])),
+            shapes=tuple(ShaclShape(shape_id=x["shape_id"], target_class=x["target_class"], properties=tuple(_property(p) for p in x.get("properties", [])), classification_floor=x.get("classification_floor", "public")) for x in data.get("shapes", [])),
         )
-        if not isinstance(pack.name, str) or not re.fullmatch(r"kognita-[a-z0-9]+(?:-[a-z0-9]+)*-ontology", pack.name):
+        if not isinstance(pack.name, str) or not re.fullmatch(r"[a-zA-Z0-9]+(?:[._-][a-zA-Z0-9]+)*", pack.name):
             raise ValueError("Invalid ontology pack name")
+        if pack.version is not None and not isinstance(pack.version, str):
+            raise ValueError("Invalid ontology pack version")
         names = [x.name for x in pack.entity_types]
         if not names or any(not isinstance(n, str) or not n for n in names) or len(names) != len(set(names)):
             raise ValueError("Entity types must be unique and nonempty")
@@ -94,24 +118,32 @@ def _pack(data: Any) -> OntologyPack:
         shape_ids = [x.shape_id for x in pack.shapes]
         if any(not isinstance(n, str) or not n for n in relation_names + shape_ids) or len(relation_names) != len(set(relation_names)) or len(shape_ids) != len(set(shape_ids)):
             raise ValueError("Relation names and shape IDs must be unique and nonempty")
+        types = {entity.name: entity for entity in pack.entity_types}
+        by_type = {}
         for entity in pack.entity_types:
             classification_rank(entity.classification_floor)
         for relation in pack.relations:
-            if not set(relation.source_classes + relation.target_classes) <= set(names):
+            if not set(relation.source_classes + relation.target_classes) <= types.keys():
                 raise ValueError("Relation references unknown class")
         for shape in pack.shapes:
-            if shape.target_class not in names:
+            if shape.target_class not in types:
                 raise ValueError("Shape references unknown class")
+            by_type.setdefault(shape.target_class, []).append(shape)
             classification_rank(shape.classification_floor)
             for prop in shape.properties:
-                if not prop.path or prop.datatype not in (None, "string", "integer", "number", "boolean") or not isinstance(prop.min_count, int) or prop.min_count < 0 or (prop.max_count is not None and (not isinstance(prop.max_count, int) or prop.max_count < max(prop.min_count, int(prop.required)))):
+                if not isinstance(prop.path, str) or not isinstance(prop.required, bool) or not prop.path or prop.datatype not in (None, "string", "integer", "number", "boolean") or not isinstance(prop.min_count, int) or prop.min_count < 0 or (prop.max_count is not None and (not isinstance(prop.max_count, int) or prop.max_count < max(prop.min_count, int(prop.required)))):
                     raise ValueError("Invalid property shape")
                 if prop.allowed_values is not None and not isinstance(prop.allowed_values, (list, tuple, set)):
                     raise ValueError("allowed_values must be a collection")
                 if prop.pattern is not None:
                     re.compile(prop.pattern)
+        object.__setattr__(pack, "_types", MappingProxyType(types))
+        object.__setattr__(pack, "_shapes", MappingProxyType({key: tuple(value) for key, value in by_type.items()}))
+        object.__setattr__(pack, "_relations", MappingProxyType({r.name: r for r in pack.relations}))
+        content = json.dumps(asdict(pack), sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+        object.__setattr__(pack, "_digest", hashlib.sha256(content).hexdigest())
         return pack
-    except (KeyError, TypeError, ValueError, re.error) as exc:
+    except (AttributeError, KeyError, TypeError, ValueError, re.error) as exc:
         raise ValueError(f"Invalid ontology pack: {exc}") from exc
 
 
@@ -119,40 +151,104 @@ _BUILTIN = {"name": "kognita-pwm-ontology", "entity_types": [{"name": n, "classi
 _REGISTRY: dict[str, Any] = {"kognita-pwm-ontology": _BUILTIN}
 
 
+_LOCK = RLock()
+
+
+def _plugins(name):
+    return [ep for ep in entry_points(group="kognos.ontology_packs") if ep.name == name]
+
+
 def register_ontology_pack(pack: Any) -> OntologyPack:
     result = load_ontology_pack(pack)
-    if result.name in _REGISTRY:
-        raise ValueError("Ontology pack already registered")
-    _REGISTRY[result.name] = asdict(result)
+    with _LOCK:
+        if result.name in _REGISTRY or _plugins(result.name):
+            raise ValueError("Ontology pack already registered")
+        _REGISTRY[result.name] = result
+    return result
+
+
+@lru_cache(maxsize=16)
+def _from_bytes(raw):
+    return _pack(json.loads(raw.decode("utf-8")))
+
+
+@lru_cache(maxsize=16)
+def _named(name):
+    matches = _plugins(name)
+    if len(matches) + int(name in _REGISTRY) > 1:
+        raise ValueError("Duplicate ontology pack name")
+    if name in _REGISTRY:
+        return load_ontology_pack(_REGISTRY[name])
+    if not matches:
+        raise ValueError(f"Unknown ontology pack: {name}")
+    value = matches[0].load()
+    data = value() if callable(value) else value
+    if isinstance(data, str) and data == name:
+        raise ValueError("Recursive ontology pack")
+    result = load_ontology_pack(data)
+    if result.name != name:
+        raise ValueError("Plugin name does not match ontology pack name")
     return result
 
 
 def load_ontology_pack(source: Any = "kognita-pwm-ontology") -> OntologyPack:
+    if isinstance(source, _Loaded) and hasattr(source, "_digest"):
+        return source
+    if isinstance(source, str) and "/" not in source and "\\" not in source:
+        with _LOCK:
+            return _named(source)
     if isinstance(source, (str, Path)):
-        if isinstance(source, str) and source in _REGISTRY:
-            return _pack(_REGISTRY[source])
         path = Path(source)
-        explicit_path = isinstance(source, Path) or "/" in source or "\\" in source
-        if not explicit_path:
-            path = Path("/__kognos_no_such_path__")
         if path.is_dir():
             path = path / "ontology.json"
-        if path.is_file():
-            try:
-                return _pack(json.loads(path.read_text(encoding="utf-8")))
-            except (OSError, json.JSONDecodeError) as exc:
-                raise ValueError(f"Cannot load ontology pack: {exc}") from exc
-        if str(source) in _REGISTRY:
-            return _pack(_REGISTRY[str(source)])
-        for ep in entry_points(group="kognos.ontology_packs"):
-            if ep.name == str(source):
-                value = ep.load()
-                result = load_ontology_pack(value() if callable(value) else value)
-                if result.name != str(source):
-                    raise ValueError("Plugin name does not match ontology pack name")
-                return result
-        raise ValueError(f"Unknown ontology pack: {source}")
+        try:
+            return _from_bytes(path.read_bytes())
+        except (OSError, json.JSONDecodeError) as exc:
+            raise ValueError(f"Cannot load ontology pack: {exc}") from exc
     return _pack(source)
+
+
+def pack_identity(pack):
+    pack = load_ontology_pack(pack)
+    return {"name": pack.name, "version": pack.version, "sha256": pack._digest}
+
+
+def _pin(root):
+    path = Path(root) / ".kognos" / "ontology.json"
+    if path.parent.is_symlink() or path.is_symlink():
+        raise ValueError("Invalid ontology pin location")
+    return path
+
+
+def pin_pack(root, pack, expect):
+    from .writeback import direct_lock
+    if not Path(root).is_dir():
+        raise ValueError("Unknown vault")
+    identity = pack_identity(pack)
+    if identity["sha256"] != expect:
+        raise ValueError("Ontology hash mismatch")
+    path = _pin(root)
+    with direct_lock(root):
+        if path.exists():
+            if json.loads(path.read_text(encoding="utf-8")) != identity:
+                raise ValueError("A different ontology is already pinned")
+        else:
+            with path.open("x", encoding="utf-8") as stream:
+                json.dump(identity, stream, sort_keys=True)
+    return identity
+
+
+def check_note_pack(note, pack):
+    root = getattr(note, "_vault_root", None)
+    if root is None:
+        return
+    path = _pin(root)
+    try:
+        pinned = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return
+    if pinned != pack_identity(pack):
+        raise ValueError("Ontology does not match this vault")
 
 
 def validate_entity(entity: dict[str, Any], pack: OntologyPack | Any, *, note_id: str | None = None) -> ValidationReport:
@@ -160,28 +256,27 @@ def validate_entity(entity: dict[str, Any], pack: OntologyPack | Any, *, note_id
     report = ValidationReport()
     eid = entity.get("id")
     cls = entity.get("ontology_class")
-    types = {x.name: x for x in pack.entity_types}
+    types = pack._types
     if not isinstance(cls, str) or cls not in types:
         report.add("ontology", "ontology_class", f"Unknown ontology class: {cls}", eid, note_id)
         return report
+    shapes = pack._shapes.get(cls, ())
     classification = entity.get("classification")
     if classification not in CLASSIFICATIONS:
         report.add("ontology", "classification", "Missing or invalid classification", eid, note_id)
     else:
-        floors = [types[cls].classification_floor] + [s.classification_floor for s in pack.shapes if s.target_class == cls]
+        floors = [types[cls].classification_floor] + [s.classification_floor for s in shapes]
         if classification_rank(classification) < max(map(classification_rank, floors)):
             report.add("ontology", "classification", "Classification is below the required floor", eid, note_id)
     props = entity.get("properties", {})
     if not isinstance(props, dict):
         report.add("ontology", "properties", "Properties must be an object", eid, note_id)
         return report
-    declared = {p.path for shape in pack.shapes if shape.target_class == cls for p in shape.properties}
+    declared = {p.path for shape in shapes for p in shape.properties}
     for key in props.keys() - declared:
         report.add("ontology", key, "Undeclared property", eid, note_id)
     datatypes = {"string": lambda x: isinstance(x, str), "integer": lambda x: isinstance(x, int) and not isinstance(x, bool), "number": lambda x: isinstance(x, (int, float)) and not isinstance(x, bool), "boolean": lambda x: isinstance(x, bool)}
-    for shape in pack.shapes:
-        if shape.target_class != cls:
-            continue
+    for shape in shapes:
         for prop in shape.properties:
             value = props.get(prop.path)
             values = [] if value is None else value if isinstance(value, list) else [value]
@@ -204,15 +299,17 @@ def validate_relation(relation: dict[str, Any], entities: dict[str, dict[str, An
     source_id, target_id = relation.get("source"), relation.get("target")
     source = entities.get(source_id) if isinstance(source_id, str) else None
     target = entities.get(target_id) if isinstance(target_id, str) else None
-    definition = next((r for r in pack.relations if r.name == name), None)
+    definition = pack._relations.get(name) if isinstance(name, str) else None
     if not definition:
         report.add("ontology", "relation.type", f"Unknown relation: {name}", note_id=note_id)
-    elif not source or not target or source.get("ontology_class") not in [x.name for x in pack.entity_types] or target.get("ontology_class") not in [x.name for x in pack.entity_types] or (definition.source_classes and source.get("ontology_class") not in definition.source_classes) or (definition.target_classes and target.get("ontology_class") not in definition.target_classes):
+    elif not source or not target or source.get("ontology_class") not in pack._types or target.get("ontology_class") not in pack._types or (definition.source_classes and source.get("ontology_class") not in definition.source_classes) or (definition.target_classes and target.get("ontology_class") not in definition.target_classes):
         report.add(name, "relation.target", "Invalid relation source or target class", note_id=note_id)
     return report
 
 
 def validate_note(note: VaultNote, pack: OntologyPack | Any) -> ValidationReport:
+    pack = load_ontology_pack(pack)
+    check_note_pack(note, pack)
     fm = note.front_matter
     properties = dict(fm.extra)
     if fm.title:

@@ -289,6 +289,7 @@ def load_note(path: Path | str, vault_root: Path | str, *, data: bytes | None = 
     digest = content_hash(raw)
     note = VaultNote(note_id, path.relative_to(root), fm, body, parse_sections(body, fm), extract_links(body, note_id, fm.supersedes), digest, raw)
     note.source_path = path.resolve()
+    note._vault_root = root.resolve()
     return note
 
 
