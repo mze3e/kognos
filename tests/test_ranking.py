@@ -27,3 +27,12 @@ def test_opt_in_migration_quarantines_only_damaged_vectors():
     assert score_passages("query", [1], rows, damaged="lexical") == pytest.approx([1, .4, 0])
     with pytest.raises(ValueError):
         score_passages("query", [float("nan")], rows, damaged="lexical")
+
+
+def test_compat_preserves_zero_and_damaged_positions():
+    pytest.importorskip("numpy")
+    rows = [("", "word", b"x"), ("", "word", array("f", [0, 0]).tobytes()),
+            ("", "", array("f", [0, 1]).tobytes()), ("", "word", None)]
+    assert score_passages("word", [0, 1], rows, numpy_compat=True,
+                          damaged="lexical") == [.4, .4, .6, .4]
+    assert score_passages("word", [0, 0], rows[1:], numpy_compat=True) == [.4, 0, .4]
