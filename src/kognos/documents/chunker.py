@@ -26,6 +26,7 @@ class Passage:
     text: str
     locator: SectionLocator
     level: int | None
+    document_context: tuple[str, ...] = ()
 
 
 def _parts(node: ParsedBlock, *, include_self: bool) -> list[str]:
@@ -130,6 +131,8 @@ class _VisibleHTML(HTMLParser):
         self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
         self.ranges: list[tuple[int, int]] = []
         self.images = []
+        self.qualifiers = []
+        self.qualifier_start = None
         self.headings = []
         self.open_heading = None
         self.tables = 0
@@ -140,6 +143,8 @@ class _VisibleHTML(HTMLParser):
                 raise DocumentError("Embedded HTML boundaries are unsupported in Markdown")
         self.feed(source)
         self.close()
+        if self.qualifier_start:
+            raise DocumentError("Unclosed document qualifier")
         if self.open_heading:
             raise DocumentError("Unclosed HTML heading")
 
@@ -174,7 +179,9 @@ class _VisibleHTML(HTMLParser):
         parts = []
         cursor = 0
         for start, length, description in self.images:
-            parts.extend([self.source[cursor:start], " <span>", html.escape(description), "</span> "])
+            parts.append(self.source[cursor:start])
+            if description:
+                parts.extend([" <span>", html.escape(description), "</span> "])
             cursor = start + length
         return "".join(parts) + self.source[cursor:]
 
@@ -183,10 +190,23 @@ class _VisibleHTML(HTMLParser):
             raise DocumentError("Embedded HTML boundaries are unsupported in Markdown")
         attributes = dict(attrs)
         style = re.sub(r"\s+", "", attributes.get("style") or "").lower()
+        if tag == "title" and "head" in self.hidden and not self.markdown:
+            title = re.match(r"<title\s*>[^<]*</title\s*>", self.source[self.source_offset():], re.I)
+            if not title:
+                raise DocumentError("Ambiguous metadata title")
+            self.images.append((self.source_offset(), title.end(), ""))
+        if tag in {"footer", "header"} and not self.hidden and not self.markdown:
+            if self.qualifier_start:
+                raise DocumentError("Nested document qualifiers")
+            self.qualifier_start = (tag, self.source_offset() + len(self.get_starttag_text()))
+        empty_icon = tag in {"i", "span"} and self.source.startswith(
+            f"</{tag}>", self.source_offset() + len(self.get_starttag_text()))
+        style = re.sub(r"(?:^|;)opacity:1(?:\.0+)?(?=;|$)", ";", style)
         if (tag == "noscript" or "hidden" in attributes or "display:none" in style
                 or "visibility:hidden" in style or "visibility:collapse" in style
-                or (attributes.get("aria-hidden") or "").strip().lower() == "true"
-                or "opacity:" in style):
+                or ((attributes.get("aria-hidden") or "").strip().lower() == "true" and not empty_icon)
+                or "opacity:" in style or "clip:" in style or "clip-path:" in style
+                or re.search(r"(?:left|top|text-indent):-", style)):
             raise DocumentError("Cannot certify visible offsets for hidden HTML")
         if tag == "img" and not self.hidden and not self.markdown:
             self._image(attrs)
@@ -208,6 +228,11 @@ class _VisibleHTML(HTMLParser):
             self.ranges.append((self.source_offset(), 0))
 
     def handle_endtag(self, tag):
+        if tag in {"footer", "header"} and not self.hidden and not self.markdown:
+            if not self.qualifier_start or self.qualifier_start[0] != tag:
+                raise DocumentError("Ambiguous document qualifier")
+            self.qualifiers.append((self.qualifier_start[1], self.source_offset()))
+            self.qualifier_start = None
         if tag in {"h1", "h2", "h3", "h4", "h5", "h6"} and not self.hidden:
             if not self.open_heading or self.open_heading[0] != tag:
                 raise DocumentError("Mismatched HTML heading")
@@ -467,7 +492,13 @@ def chunk(
     if source is not None and suffix in {".htm", ".html"}:
         # Docling may classify a withdrawal notice as furniture. A missing
         # qualifier can change the meaning or sensitivity of all later text.
-        visible = _SourceView.of(source, suffix).text
+        from dataclasses import replace
+        view = _SourceView.of(source, suffix)
+        visible = view.text
+        qualifiers = tuple(visible[bisect.bisect_left(view.starts, a):bisect.bisect_left(view.starts, b)].strip()
+                           for a, b in _VisibleHTML(source).qualifiers)
+        if qualifiers:
+            passages = [replace(p, document_context=qualifiers) for p in passages]
         retained = "".join(p.text for p in passages)
         if "".join(visible.split()) != "".join(retained.split()):
             raise DocumentError("Conversion did not preserve all visible HTML text")
