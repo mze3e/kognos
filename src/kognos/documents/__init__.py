@@ -1,10 +1,11 @@
 """Extract source-located passages for review without publishing to a vault."""
+from dataclasses import replace
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from .chunker import Passage, chunk
 from .errors import ConfigError, DocumentError
-from .locator import SectionLocator, source_text
+from .locator import SectionLocator, docx_context, source_text
 
 
 def parse_document(source: Path | str, *, document: str | None = None) -> list[Passage]:
@@ -32,6 +33,8 @@ def parse_document(source: Path | str, *, document: str | None = None) -> list[P
         except Exception as exc:
             raise DocumentError("Document conversion failed") from exc
         passages = chunk(root, document=reference, source=text, suffix=snapshot.suffix)
+        if snapshot.suffix == ".docx" and (context := docx_context(snapshot)):
+            passages = [replace(item, document_context=context) for item in passages]
     if not passages:
         raise DocumentError("No passages could be located in the source")
     return passages

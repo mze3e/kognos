@@ -218,6 +218,9 @@ def tree_from_document(document: Any, *, markdown: bool = True, html: bool = Fal
             block = ParsedBlock(text=heading, label=label, level=_level_of(item, label),
                                 provenance=_provenance_of(item))
         if block is None:
+            # Its children still belong where it stood, not to the document.
+            if _self_ref(item):
+                parents[_self_ref(item)] = _parent_ref(item)
             continue
         parent = _parent_ref(item)
         seen = set()
