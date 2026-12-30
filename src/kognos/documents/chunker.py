@@ -79,6 +79,46 @@ def _locator(
     )
 
 
+def _markdown_masks(source: str):
+    """Mark code and non-content syntax without moving any source offsets."""
+    literal = bytearray(len(source))
+    syntax = bytearray(len(source))
+    fence = None
+    offset = 0
+
+    def mark(mask, start, end):
+        mask[start:end] = b"\x01" * (end - start)
+
+    for line in source.splitlines(keepends=True):
+        body = line.rstrip("\r\n")
+        end = offset + len(body)
+        marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", body)
+        if fence:
+            if (marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence)
+                    and not marker[2].strip()):
+                mark(syntax, offset, end)
+                fence = None
+            else:
+                mark(literal, offset, end)
+        elif marker and not (marker[1].startswith("`") and "`" in marker[2]):
+            fence = marker[1]
+            mark(syntax, offset, end)
+        else:
+            for match in re.finditer(r"(?<![\\`])(`+)(?!`)(.+?)(?<!`)\1(?!`)", body):
+                mark(literal, offset + match.start(), offset + match.end())
+                mark(syntax, offset + match.start(), offset + match.start(2))
+                mark(syntax, offset + match.end(2), offset + match.end())
+        offset += len(line)
+    if fence:
+        raise DocumentError("Unclosed Markdown code fence")
+    masked = "".join(" " if literal[i] or syntax[i] else c for i, c in enumerate(source))
+    # Reference definitions, blockquote prefixes and tag attributes cannot
+    # supply the first occurrence of a quoted passage.
+    for match in re.finditer(r"(?m)^ {0,3}(?:\[[^\]\n]+\]:[^\n]*|(?:> *)+)|</?[a-zA-Z][\w:-]*(?:\s+[^<>\n]*)?/?>", masked):
+        mark(syntax, *match.span())
+    return masked, literal, syntax
+
+
 class _VisibleHTML(HTMLParser):
     """Collect raw text ranges, excluding attributes, comments and scripts."""
 
@@ -94,13 +134,9 @@ class _VisibleHTML(HTMLParser):
         self.tables = 0
         self.hidden = set()
         if markdown:
-            # Raw-text HTML states (including an unclosed comment) cannot
-            # swallow later boundaries. Reject ambiguous literal headings too.
+            source, _, _ = _markdown_masks(source)
             if re.search(r"<(?:h[1-6]|template)(?=[\s/>])", source, re.I):
                 raise DocumentError("Embedded HTML boundaries are unsupported in Markdown")
-            # Do not let examples change the HTML tokenizer state. Keep line
-            # lengths stable for diagnostics and leave citation input intact.
-            source = re.sub(r"`+[^`\n]*`+", lambda m: " " * len(m[0]), source)
         self.feed(source)
         self.close()
         if self.open_heading:
@@ -179,7 +215,13 @@ def _markdown_ranges(source: str) -> list[tuple[int, int]]:
             depth += (source[index] == "(") - (source[index] == ")")
             index += 1
         if not depth:
-            opening = source.rfind("[", start, match.start())
+            opening = match.start()
+            nesting = 1
+            while opening > start and nesting:
+                opening -= 1
+                nesting += (source[opening] == "]") - (source[opening] == "[")
+            if nesting:
+                continue
             if opening < start:
                 continue
             if opening > start:
@@ -194,6 +236,10 @@ def _markdown_ranges(source: str) -> list[tuple[int, int]]:
         if depth > 32:
             raise DocumentError("Excessive Markdown nesting")
         for mark in formatting.finditer(source, start, end):
+            if mark[1].startswith("_") and (
+                    (mark.start() and source[mark.start()-1].isalnum())
+                    or (mark.end() < len(source) and source[mark.end()].isalnum())):
+                continue
             if mark.start() > start:
                 visible.append((start, mark.start() - start))
             if mark.group(1) == "`":
@@ -234,8 +280,10 @@ class _SourceView:
         is_html = suffix in {".htm", ".html"}
         parser = _VisibleHTML(source) if is_html else None
         ranges = parser.ranges if parser else [(0, len(source))]
+        literal = syntax = None
         if suffix in {".md", ".markdown"}:
-            ranges = _markdown_ranges(source)
+            masked, literal, syntax = _markdown_masks(source)
+            ranges = _markdown_ranges("".join(" " if syntax[i] else c for i, c in enumerate(masked)))
         for index, size in ranges:
             length = min(index + size, len(source))
             if not size and chars and chars[-1] != " ":
@@ -243,8 +291,12 @@ class _SourceView:
                 starts.append(index)
                 ends.append(index)
             while index < length:
-                entity = _ENTITY.match(source, index) if suffix != ".docx" and source[index] == "&" else None
-                escape = _MD_ESCAPE.match(source, index) if not is_html and suffix != ".docx" and source[index] == "\\" else None
+                if syntax is not None and syntax[index]:
+                    index += 1
+                    continue
+                code = literal is not None and literal[index]
+                entity = _ENTITY.match(source, index) if not code and suffix != ".docx" and source[index] == "&" else None
+                escape = _MD_ESCAPE.match(source, index) if not code and not is_html and suffix != ".docx" and source[index] == "\\" else None
                 if entity is not None:
                     decoded = html.unescape(entity.group(0))
                     end = entity.end()
@@ -296,6 +348,8 @@ def _block_spans(root: ParsedBlock, source: str, suffix: str) -> dict[int, tuple
         nonlocal cursor
         needle = node.text.strip()
         if needle and node.label != "document":
+            if expected is not None and is_heading(node) and len(heading_spans) < len(expected):
+                cursor = max(cursor, expected[len(heading_spans)][0])
             span = view.find(needle, cursor)
             if suffix == ".docx":
                 at = source.find(needle, cursor)
