@@ -179,7 +179,7 @@ def _flat_heading_level(block: ParsedBlock) -> ParsedBlock:
     return block
 
 
-def tree_from_document(document: Any, *, markdown: bool = True) -> ParsedBlock:
+def tree_from_document(document: Any, *, markdown: bool = True, html: bool = False) -> ParsedBlock:
     """Copy a Docling document into Kognos's tree.
 
     Parent links are kept when they already nest headings. A flat reading
@@ -192,7 +192,9 @@ def tree_from_document(document: Any, *, markdown: bool = True) -> ParsedBlock:
               if _label_name(group) == "inline"}
     consumed: set[str] = set()
     table_refs: set[str] = set()
-    for entry in document.iterate_items():
+    # HTML furniture can contain legally significant qualification text.
+    options = {"included_content_layers": {"body", "furniture"}} if html else {}
+    for entry in document.iterate_items(**options):
         item = entry[0] if isinstance(entry, tuple) else entry
         if _self_ref(item) in consumed:
             continue
@@ -259,7 +261,7 @@ def convert_path(path: Path) -> ParsedBlock:
         raise DocumentError(
             "document conversion returned no document; ingestion indexes nothing"
         )
-    return tree_from_document(document, markdown=suffix in {".md", ".markdown"})
+    return tree_from_document(document, markdown=suffix in {".md", ".markdown"}, html=suffix in {".htm", ".html"})
 
 
 __all__ = [
