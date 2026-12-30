@@ -307,3 +307,25 @@ def test_code_info_cannot_supply_citation(tmp_path):
     path.write_text(raw)
     passage, = parse_document(path)
     assert passage.locator.charspan == (8, 12)
+
+
+def test_alt_is_located_in_order_and_cannot_introduce_heading(tmp_path):
+    pytest.importorskip("docling")
+    path = tmp_path / "alt.html"
+    raw = ('<h1>Policy</h1><img src="fake alt=Restricted" alt="Restricted &amp; private">'
+           '<p>Visible</p><h2>Next</h2><p>Other</p>')
+    path.write_text(raw)
+    first, second = parse_document(path)
+    assert "Restricted & private" in first.text
+    assert first.text.index("Restricted") < first.text.index("Visible")
+    assert "Restricted" not in second.text
+    assert raw[slice(*first.locator.charspan)].endswith("Visible")
+    path.write_text('<img title="same" alt="same">')
+    only, = parse_document(path)
+    assert only.locator.charspan == (23, 27)
+    path.write_text('<img alt="first" alt="second">')
+    with pytest.raises(DocumentError):
+        parse_document(path)
+    path.write_text('<h1>Guide</h1><img alt="&lt;h2&gt;Example&lt;/h2&gt;">')
+    only, = parse_document(path)
+    assert "<h2>Example</h2>" in only.text

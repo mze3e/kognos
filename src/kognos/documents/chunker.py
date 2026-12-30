@@ -129,6 +129,7 @@ class _VisibleHTML(HTMLParser):
         self.source = source
         self.lines = [0] + [m.end() for m in re.finditer("\n", source)]
         self.ranges: list[tuple[int, int]] = []
+        self.images = []
         self.headings = []
         self.open_heading = None
         self.tables = 0
@@ -146,6 +147,37 @@ class _VisibleHTML(HTMLParser):
         line, column = self.getpos()
         return self.lines[line - 1] + column
 
+    def _image(self, attrs):
+        """Locate the actual alt attribute, never a matching substring in src."""
+        tag = self.get_starttag_text()
+        pos = 4
+        alt = None
+        for name, value in attrs:
+            match = re.compile(r"""\s+([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?""").match(tag, pos)
+            if match is None or match[1].lower() != name:
+                raise DocumentError("Ambiguous HTML image attributes")
+            pos = match.end()
+            if name != "alt":
+                continue
+            if alt is not None or value is None:
+                raise DocumentError("Ambiguous HTML image description")
+            group = match.lastindex
+            if html.unescape(match[group]) != value:
+                raise DocumentError("Ambiguous HTML image description")
+            alt = (self.source_offset() + match.start(group), len(match[group]))
+        if alt and alt[1]:
+            self.ranges.extend([(alt[0], 0), alt, (sum(alt), 0)])
+            self.images.append((self.source_offset(), len(tag), dict(attrs)["alt"]))
+
+    def conversion_source(self):
+        """Keep descriptions in place instead of Docling's deferred captions."""
+        parts = []
+        cursor = 0
+        for start, length, description in self.images:
+            parts.extend([self.source[cursor:start], " <span>", html.escape(description), "</span> "])
+            cursor = start + length
+        return "".join(parts) + self.source[cursor:]
+
     def handle_starttag(self, tag, attrs):
         if self.markdown and tag in {"h1", "h2", "h3", "h4", "h5", "h6", "template"}:
             raise DocumentError("Embedded HTML boundaries are unsupported in Markdown")
@@ -156,6 +188,8 @@ class _VisibleHTML(HTMLParser):
                 or (attributes.get("aria-hidden") or "").strip().lower() == "true"
                 or "opacity:" in style):
             raise DocumentError("Cannot certify visible offsets for hidden HTML")
+        if tag == "img" and not self.hidden and not self.markdown:
+            self._image(attrs)
         if tag == "table":
             self.tables += 1
         if self.tables and tag in {"h1", "h2", "h3", "h4", "h5", "h6"}:
