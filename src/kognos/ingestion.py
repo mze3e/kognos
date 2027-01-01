@@ -75,6 +75,8 @@ class IngestionPipeline:
         self.remote_max_classification = remote_max_classification
 
     def ingest(self, note: VaultNote, mode: IngestionMode | str, *, extraction: dict | None = None, verified: bool = False, verifier: str | None = None, source_ref: str | None = None, submitted_by: str | None = None) -> IngestionResult:
+        from .ontology import check_note_pack
+        check_note_pack(note, self.pack)
         mode = IngestionMode(mode)
         # Staged output cannot inherit an approved state from an input note.
         result = IngestionResult(mode, note.note_id, "draft", content_hash(note.raw_text), note.front_matter)

@@ -89,7 +89,29 @@ The core has no dependencies. Install `kognos[openai]` or `kognos[local-embeddin
 
 ## Ontologies and staged ingestion
 
-Step 3 provides a built-in `kognita-pwm-ontology` starter pack and domain-independent ontology models. Load a custom `kognita-<domain>-ontology` pack from a Python dictionary or dataclass, a JSON file, a directory containing `ontology.json`, or an entry point in the `kognos.ontology_packs` group. Register packs with `register_ontology_pack`. Packs define entity types, property shapes, typed relations, and classification floors. Validation reports identify missing fields, invalid datatypes, cardinality, patterns, enum values, unknown classes, invalid relation targets, and insufficient classification.
+Step 3 provides a built-in `kognita-pwm-ontology` starter pack and domain-independent ontology models. Load a custom named pack from a Python dictionary or dataclass, a JSON file, a directory containing `ontology.json`, or an entry point in the `kognos.ontology_packs` group. Register packs with `register_ontology_pack`. Packs define entity types, property shapes, typed relations, and classification floors. Validation reports identify missing fields, invalid datatypes, cardinality, patterns, enum values, unknown classes, invalid relation targets, and insufficient classification.
+
+Pack names may contain letters and digits separated by dots, underscores
+or hyphens. Installed names must be unique. Installing a plugin does not
+activate it. Restart the process after changing installed plugins. Loaded
+packs are immutable snapshots. Changes to a JSON file produce a new snapshot.
+
+Inspect and pin the reviewed definitions before admitting vault traffic.
+
+```sh
+kognos ontology show --pack ./ontology.json
+kognos ontology pin --vault ./vault --pack ./ontology.json --expect "$REVIEWED_SHA256"
+```
+
+The fingerprint covers the normalized definitions. Supply the matching
+pack to validation and ingestion. A different definition, including an
+edited file with the same name, fails. A pin cannot be overwritten by
+this command. Protect the vault metadata directory with operator-only
+write access. Unpinned vaults retain their previous behavior.
+
+A parent and a nested vault cannot be pinned to different definitions, even
+by two commands at once. Pinning locks only files in the vault's own
+`.kognos` directory, and gives up after a limited wait.
 
 ```python
 from kognos import EntityRegistry, IngestionPipeline, ReviewQueue, load_ontology_pack

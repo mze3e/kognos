@@ -88,6 +88,7 @@ class VaultNote:
     links: list[TypedLink]
     content_hash: str
     raw_text: str
+    _vault_root: Path | None = field(default=None, repr=False, compare=False)
 
 
 @dataclass

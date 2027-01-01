@@ -58,6 +58,11 @@ def build_parser() -> argparse.ArgumentParser:
     review.add_argument("--zone", action="append", required=True)
     review.add_argument("--ceiling", choices=("public", "internal", "confidential", "restricted"), required=True)
     review.add_argument("--status", default="in_review")
+    ontology = commands.add_parser("ontology", help="inspect a pack or pin it to a vault")
+    ontology.add_argument("action", choices=("show", "pin"))
+    ontology.add_argument("--pack", required=True)
+    ontology.add_argument("--vault")
+    ontology.add_argument("--expect")
     access = commands.add_parser("access", help="open a vault to direct connections, or keep it for Kognita")
     access.add_argument("mode", nargs="?", choices=("open", "connected"), help="omit to show the current mode")
     access.add_argument("--vault", required=True)
@@ -103,6 +108,19 @@ def main(argv: Sequence[str] | None = None) -> int:
                 print(f"Database error: {exc}")
                 ok = False
         return 0 if ok else 1
+    if args.command == "ontology":
+        from .ontology import load_ontology_pack, pack_identity, pin_pack
+        try:
+            pack = load_ontology_pack(args.pack)
+            if args.action == "pin":
+                if not args.vault or not args.expect:
+                    raise ValueError("Pin requires --vault and --expect")
+                pin_pack(args.vault, pack, args.expect)
+            print(json.dumps(pack_identity(pack)))
+            return 0
+        except (ValueError, OSError, LookupError, ImportError) as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
     if args.command == "access":
         from .writeback import is_open, set_open
         root = Path(args.vault).resolve()
