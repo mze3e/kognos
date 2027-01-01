@@ -20,6 +20,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--version", action="version", version=f"kognos {__version__}")
     commands = parser.add_subparsers(dest="command")
     commands.add_parser("info", help="show package information")
+    parse = commands.add_parser("parse-document", help="extract local passages for review as JSON")
+    parse.add_argument("source", type=Path)
+    parse.add_argument("--document", help="document reference for citations")
     doctor = commands.add_parser("doctor", help="check local prerequisites")
     doctor.add_argument("--vault")
     doctor.add_argument("--db")
@@ -69,6 +72,15 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.command == "parse-document":
+        from .documents import DocumentError, parse_document
+        try:
+            passages = parse_document(args.source, document=args.document)
+        except (OSError, DocumentError) as exc:
+            print(f"Cannot parse document: {exc}", file=sys.stderr)
+            return 1
+        print(json.dumps([asdict(item) for item in passages], allow_nan=False))
+        return 0
     if args.command == "info":
         for key, value in describe().items(): print(f"{key}: {value}")
         return 0

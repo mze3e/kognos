@@ -125,3 +125,52 @@ Install `kognos[neo4j]` for the Neo4j adapter and construct `Neo4jIndexBackend` 
 ## Approvals
 
 Kognita HUMAN_APPROVAL is a hold, not permission to execute. A trusted gate must verify a non-empty approval ID, approved status, any supplied expiry, and the exact canonical payload hash before Kognos accepts it. Pending, marked, rejected, expired, missing, and mismatched approvals are denied. ALLOW decisions require decision and evidence IDs.
+
+## Importing document sections for review
+
+Install the optional parser with `pip install 'kognos[docling]'`. Run
+`kognos parse-document report.docx --document Handbook` or
+`kognos parse-document report.html` to print a JSON list of passages.
+The Python entry point is `kognos.documents.parse_document(path)`.
+Markdown input shares the same parser.
+
+Each section keeps its heading path and source character range. For HTML
+the range refers to the original UTF-8 text. For Word it refers to the
+paragraph text returned by `kognos.documents.source_text(path)`. A failed
+conversion or a passage without a source location stops the import.
+
+The command prints the document contents. Use trusted local files and
+keep output within the document's access boundary. Review, classification
+and authorization are still required before storage. The parser cannot
+publish to a vault, change approvals or write to the search index.
+
+For SQLite text search, BM25 statistics come from the caller's eligible
+sections only. Ranking uses a temporary in-memory FTS5 table on a separate
+SQLite connection closed in a finally block. Scratch writes cannot roll back
+the caller’s transaction. This keeps excluded documents out
+of visible scores at the cost of rebuilding the eligible text corpus for
+each query. Size memory for the largest scope a caller can access.
+
+An interrupt on the catalog connection stops its own SQL. It does not
+interrupt a ranking query already running on the scratch connection.
+A proxy must withhold canceled results and wait for the worker to settle.
+The shared index still scans rows and checks eligibility. Search scores
+are scoped, but timing isolation is not guaranteed. Use separate vaults
+and indexes when tenants require timing isolation.
+
+Document citations use character offsets into the original UTF-8 text,
+including both characters in CRLF. Headings inside HTML tables are refused
+because flattening them could merge sections with different access rules.
+Markdown tables are unsupported. Word offsets refer to the extracted text.
+
+A page title, classification metadata, page headers and footers, and Word
+document properties, headers, footers and notes are returned as
+`document_context` on every passage. They have no body offsets. Treat any
+handling mark or identity in them as a floor for the whole document.
+
+The HTML parser is not a browser. It accepts a short list of CSS
+declarations that keep text readable on any element, in attributes and in
+`<style>`, and refuses the document otherwise. External stylesheets, white
+or very small text, off-page positions, embedded media and text inside SVG
+drawings are refused. Scripts are not run. An SVG title is kept as its
+description. Word text that is hidden, white or under 4 points is refused.

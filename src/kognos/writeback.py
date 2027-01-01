@@ -63,6 +63,15 @@ class OpenGate:
         return GateDecision("ALLOW", f"local:{uuid.uuid4()}", f"not-evidence:{uuid.uuid4()}")
 
 
+def validate_note_text(text: str) -> None:
+    import re
+    if not text or len(text.encode("utf-8")) > 65536:
+        raise ValueError("A note needs text of up to 64 KB")
+    # Either would fill an answer, so that other agents' searches fail.
+    if re.search(r"[\x00-\x08\x0b-\x1f\x7f-\x9f]", text) or any(line.lstrip().startswith("#") and len(line) > 1000 for line in text.splitlines()):
+        raise ValueError("The text holds a control character, or a heading longer than 1000 characters")
+
+
 def validate_tier(tier: str, payload: dict, submitted_by: str) -> None:
     if tier == "working":
         if "expires_at" in payload:
