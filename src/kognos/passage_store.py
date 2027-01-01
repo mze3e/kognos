@@ -10,6 +10,7 @@ from contextlib import closing
 from dataclasses import dataclass
 import hashlib
 import json
+from itertools import islice
 from math import isfinite
 import os
 from pathlib import Path
@@ -79,11 +80,22 @@ class PassageStore:
             db.execute("BEGIN")
             if db.execute("SELECT version, model, dimension, endian FROM generation").fetchall() != [self._metadata()]:
                 raise ValueError("Incompatible passage snapshot")
-            for key in keys:
-                row = db.execute("SELECT title, body, vector FROM passage WHERE key=?", (key,)).fetchone()
-                if row is None or passage_key(*row) != key:
+            # Keep SQL parameter count bounded. Preserve every input position
+            # (including repeats) for the scorer's exact matrix reduction order.
+            pending = iter(keys)
+            while batch := list(islice(pending, 256)):
+                unique = tuple(dict.fromkeys(batch))
+                slots = ",".join("?" for _ in unique)
+                fetched = {}
+                for key, title, body, vector in db.execute(
+                        f"SELECT key, title, body, vector FROM passage WHERE key IN ({slots})", unique):
+                    if passage_key(title, body, vector) != key:
+                        raise ValueError("Rebuild the passage snapshot")
+                    fetched[key] = title, body, vector
+                if len(fetched) != len(unique):
                     raise ValueError("Rebuild the passage snapshot")
-                yield row
+                for key in batch:
+                    yield fetched[key]
 
     def score(self, query, vector, keys, *, numpy_compat=False):
         """Fetch only selected rows. Preserve repeats and the caller's tie order."""

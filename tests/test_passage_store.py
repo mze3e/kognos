@@ -34,3 +34,27 @@ def test_partial_build_is_not_published(tmp_path, rows):
     with pytest.raises(ValueError):
         PassageStore(path, "example", 2).build(rows)
     assert not path.exists()
+
+
+def test_bounded_reads_preserve_order_across_batches(tmp_path, monkeypatch):
+    import sqlite3
+
+    store = PassageStore(tmp_path / "many.sqlite", "example", 2)
+    corpus = [(str(n), "alpha", A[2] if n % 2 else B[2]) for n in range(300)]
+    store.build(corpus)
+    rows = corpus[::-1] + corpus + [C, C]
+    keys = [passage_key(*row) for row in rows]
+    original = sqlite3.connect
+    statements = []
+
+    def traced(*args, **kwargs):
+        connection = original(*args, **kwargs)
+        connection.set_trace_callback(statements.append)
+        return connection
+
+    monkeypatch.setattr(sqlite3, "connect", traced)
+    assert store.score("alpha", [1, 0], iter(keys[:-2])) == score_passages("alpha", [1, 0], rows[:-2])
+    assert sum("FROM passage WHERE" in sql for sql in statements) == 3
+    with pytest.raises(ValueError, match="Rebuild"):
+        store.score("alpha", [1, 0], iter(keys))
+    assert store.score("alpha", [1, 0], []) == []
