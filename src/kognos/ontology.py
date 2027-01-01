@@ -395,6 +395,20 @@ def validate_relation(relation: dict[str, Any], entities: dict[str, dict[str, An
     return report
 
 
+_NUMBERS = {"integer": (re.compile(r"-?(?:0|[1-9][0-9]*)"), int),
+            "number": (re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?"), float)}
+
+
+def _typed(value, datatype):
+    """Front matter holds numbers as text. Read one as a number only where the pack asks for one."""
+    if isinstance(value, list):
+        return [_typed(item, datatype) for item in value]
+    if datatype not in _NUMBERS or not isinstance(value, str) or len(value) > 64:
+        return value
+    pattern, convert = _NUMBERS[datatype]
+    return convert(value) if pattern.fullmatch(value) else value
+
+
 def validate_note(note: VaultNote, pack: OntologyPack | Any) -> ValidationReport:
     pack = load_ontology_pack(pack)
     check_note_pack(note, pack)
@@ -402,4 +416,9 @@ def validate_note(note: VaultNote, pack: OntologyPack | Any) -> ValidationReport
     properties = dict(fm.extra)
     if fm.title:
         properties.setdefault("name", fm.title)
+    for shape in pack.shapes:
+        if shape.target_class == fm.ontology_class:
+            for prop in shape.properties:
+                if prop.path in properties:
+                    properties[prop.path] = _typed(properties[prop.path], prop.datatype)
     return validate_entity({"id": note.note_id, "ontology_class": fm.ontology_class, "classification": fm.classification, "properties": properties}, pack, note_id=note.note_id)
