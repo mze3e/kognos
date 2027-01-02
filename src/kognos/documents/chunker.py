@@ -81,12 +81,22 @@ def _locator(
     )
 
 
+#: Comments and script/style content are never rendered, so a citation
+#: must not be allowed to resolve inside them, as the HTML path already
+#: requires for comments and script/style tags.
+_HIDDEN_MARKDOWN_HTML = re.compile(r"(?is)<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>")
+
+
 def _markdown_masks(source: str):
     """Mark code and non-content syntax without moving any source offsets."""
     literal = bytearray(len(source))
     syntax = bytearray(len(source))
     fence = None
     offset = 0
+    # An indented code block starts only at a blank line or document start,
+    # or continues a block already open; it never interrupts a paragraph.
+    indent_active = False
+    prev_blank = True
 
     def mark(mask, start, end):
         mask[start:end] = b"\x01" * (end - start)
@@ -102,14 +112,24 @@ def _markdown_masks(source: str):
                 fence = None
             else:
                 mark(literal, offset, end)
+            indent_active = prev_blank = False
         elif marker and not (marker[1].startswith("`") and "`" in marker[2]):
             fence = marker[1]
             mark(syntax, offset, end)
+            indent_active = prev_blank = False
         else:
-            for match in re.finditer(r"(?<![\\`])(`+)(?!`)(.+?)(?<!`)\1(?!`)", body):
-                mark(literal, offset + match.start(), offset + match.end())
-                mark(syntax, offset + match.start(), offset + match.start(2))
-                mark(syntax, offset + match.end(2), offset + match.end())
+            blank = not body.strip()
+            if blank:
+                prev_blank = True
+            elif re.match(r" {4}|\t", body) and (prev_blank or indent_active):
+                mark(literal, offset, end)
+                indent_active, prev_blank = True, False
+            else:
+                indent_active = prev_blank = False
+                for match in re.finditer(r"(?<![\\`])(`+)(?!`)(.+?)(?<!`)\1(?!`)", body):
+                    mark(literal, offset + match.start(), offset + match.end())
+                    mark(syntax, offset + match.start(), offset + match.start(2))
+                    mark(syntax, offset + match.end(2), offset + match.end())
         offset += len(line)
     if fence:
         raise DocumentError("Unclosed Markdown code fence")
@@ -118,6 +138,10 @@ def _markdown_masks(source: str):
     # supply the first occurrence of a quoted passage.
     for match in re.finditer(r"(?m)^ {0,3}(?:\[[^\]\n]+\]:[^\n]*|(?:> *)+)|</?[a-zA-Z][\w:-]*(?:\s+[^<>\n]*)?/?>", masked):
         mark(syntax, *match.span())
+    for match in _HIDDEN_MARKDOWN_HTML.finditer(masked):
+        mark(syntax, *match.span())
+    if re.search(r"(?i)<!--|<script\b|<style\b", _HIDDEN_MARKDOWN_HTML.sub("", masked)):
+        raise DocumentError("Unclosed HTML comment or script/style in Markdown")
     return masked, literal, syntax
 
 
@@ -360,22 +384,44 @@ class _VisibleHTML(HTMLParser):
         self.handle_entityref("#" + name)
 
 
+def _paren_match(source: str) -> dict[int, int]:
+    """Map each unescaped ``(`` to the index just after the unescaped ``)``
+    that balances it, within the same physical line.
+
+    A single forward pass with a stack, reused by every ``](`` candidate in
+    :func:`_markdown_ranges` instead of a fresh rescan of the line tail for
+    each one; each source position is visited a bounded number of times.
+    """
+    matches: dict[int, int] = {}
+    stack: list[int] = []
+    index = 0
+    length = len(source)
+    while index < length:
+        char = source[index]
+        if char == "\n":
+            stack.clear()
+            index += 1
+        elif char == "\\":
+            index += 2
+        else:
+            if char == "(":
+                stack.append(index)
+            elif char == ")" and stack:
+                matches[stack.pop()] = index + 1
+            index += 1
+    return matches
+
+
 def _markdown_ranges(source: str) -> list[tuple[int, int]]:
     """Keep link labels, excluding destinations with balanced parentheses."""
     start = 0
     ranges = []
+    closes = _paren_match(source)
     for match in re.finditer(r"(?<!\\)\]\(", source):
         if match.start() < start:
             continue
-        depth = 1
-        index = match.end()
-        while depth and index < len(source) and source[index] != "\n":
-            if source[index] == "\\":
-                index += 2
-                continue
-            depth += (source[index] == "(") - (source[index] == ")")
-            index += 1
-        if not depth:
+        index = closes.get(match.end() - 1)
+        if index is not None:
             opening = match.start()
             nesting = 1
             while opening > start and nesting:

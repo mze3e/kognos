@@ -19,7 +19,7 @@ _NAMED = {
 }
 _KEYWORDS = {
     "display": "block inline inline-block list-item table table-row table-cell table-caption "
-               "table-row-group table-header-group table-footer-group table-column table-column-group",
+               "table-row-group table-header-group table-footer-group",
     "visibility": "visible",
     "overflow": "visible auto", "overflow-x": "visible auto", "overflow-y": "visible auto",
     "position": "static",
@@ -45,7 +45,11 @@ _LENGTH = re.compile(r"(\d{1,4}(?:\.\d{1,6})?|\.\d{1,6})(px|pt|em|rem|ex|ch|mm|c
 #: The most a length may move or indent text, by unit.
 _LIMITS = {"": 0, "px": 200, "pt": 150, "em": 12, "rem": 12, "ex": 24, "ch": 24,
            "mm": 50, "cm": 5, "in": 2, "pc": 12, "%": 50}
-_SMALLEST_FONT = {"px": 8, "pt": 6, "rem": 0.5, "em": 1, "%": 100}
+#: Each declaration is checked on its own, with no selector or cascade
+#: resolution, so a ``rem`` value cannot be resolved against the real root
+#: font size. The floor assumes the worst case the module itself allows for
+#: a root, 8px, so a passing ``rem`` value can never resolve below 8px.
+_SMALLEST_FONT = {"px": 8, "pt": 6, "rem": 1, "em": 1, "%": 100}
 
 
 def _refuse(what: str) -> DocumentError:

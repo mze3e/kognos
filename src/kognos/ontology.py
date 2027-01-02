@@ -388,15 +388,25 @@ def validate_relation(relation: dict[str, Any], entities: dict[str, dict[str, An
     source = entities.get(source_id) if isinstance(source_id, str) else None
     target = entities.get(target_id) if isinstance(target_id, str) else None
     definition = pack._relations.get(name) if isinstance(name, str) else None
+    source_class = source.get("ontology_class") if source else None
+    target_class = target.get("ontology_class") if target else None
     if not definition:
         report.add("ontology", "relation.type", f"Unknown relation: {name}", note_id=note_id)
-    elif not source or not target or source.get("ontology_class") not in pack._types or target.get("ontology_class") not in pack._types or (definition.source_classes and source.get("ontology_class") not in definition.source_classes) or (definition.target_classes and target.get("ontology_class") not in definition.target_classes):
+    elif (not source or not target or not isinstance(source_class, str) or not isinstance(target_class, str)
+            or source_class not in pack._types or target_class not in pack._types
+            or (definition.source_classes and source_class not in definition.source_classes)
+            or (definition.target_classes and target_class not in definition.target_classes)):
         report.add(name, "relation.target", "Invalid relation source or target class", note_id=note_id)
     return report
 
 
+def _number(text: str) -> int | float:
+    """Keep integer-form text exact; only a decimal part needs ``float``."""
+    return float(text) if "." in text else int(text)
+
+
 _NUMBERS = {"integer": (re.compile(r"-?(?:0|[1-9][0-9]*)"), int),
-            "number": (re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?"), float)}
+            "number": (re.compile(r"-?(?:0|[1-9][0-9]*)(?:\.[0-9]+)?"), _number)}
 
 
 def _typed(value, datatype):

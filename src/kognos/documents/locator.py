@@ -152,8 +152,15 @@ def _refuse_hidden_word_text(body: ET.Element, styles: ET.Element) -> None:
         for node in properties.iter():
             if node.tag in {_W + "vanish", _W + "specVanish"} and _is_on(node):
                 return True
+            if node.tag == _W + "sz" and (node.get(_W + "val") or "").isdigit() and int(node.get(_W + "val")) < 8:
+                return True
+            if node.tag == _W + "color" and light_background("#" + (node.get(_W + "val") or "").lower()):
+                return True
         return False
 
+    defaults = styles.find(_W + "docDefaults")
+    if defaults is not None and hides(defaults):
+        raise DocumentError("Word document defaults hide text; cannot be cited as visible")
     hidden = {style.get(_W + "styleId") for style in styles.iter(_W + "style") if hides(style)}
     based = {style.get(_W + "styleId"): base.get(_W + "val")
              for style in styles.iter(_W + "style") if (base := style.find(_W + "basedOn")) is not None}
