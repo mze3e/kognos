@@ -141,6 +141,6 @@ The current service records proposals, enforces the lock, asks the gate again wh
 
 ## Kognita integration points
 
-This connection is not built yet.
+This connection shipped with `kognos serve` and `kognita_kognos.Mount` in Kognita 0.10.0.
 
 Kognita authenticates the agent, constructs `CallerContext`, mounts the dispatcher behind its MCP proxy, applies policy and proposal locks, and handles review and publication. Kognos does not authenticate callers itself in this setup. The index returns scoped citations and classification metadata to the proxy; health and signals support operational monitoring. Kognita remains independently importable without loading Kognos.
