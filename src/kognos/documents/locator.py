@@ -148,15 +148,37 @@ def docx_context(path: Path) -> tuple[str, ...]:
 
 
 def _refuse_hidden_word_text(body: ET.Element, styles: ET.Element) -> None:
+    _conditional = _W + "tblStylePr"
+
+    def own_descendants(element: ET.Element):
+        """``element``'s descendants, not reaching into a nested conditional
+        table-style region, which judges its own color against its own fill."""
+        for child in element:
+            if child.tag == _conditional:
+                continue
+            yield child
+            yield from own_descendants(child)
+
     def hides(properties: ET.Element) -> bool:
-        for node in properties.iter():
+        # A light text color is only unreadable without a dark fill behind
+        # it in the same style or conditional region, such as a table
+        # style's white-on-dark header row.
+        fill = None
+        for node in own_descendants(properties):
+            if node.tag == _W + "shd":
+                value = (node.get(_W + "fill") or "").lower()
+                if value and value != "auto":
+                    fill = value
+        dark_fill = fill is not None and not light_background("#" + fill)
+        for node in own_descendants(properties):
             if node.tag in {_W + "vanish", _W + "specVanish"} and _is_on(node):
                 return True
             if node.tag == _W + "sz" and (node.get(_W + "val") or "").isdigit() and int(node.get(_W + "val")) < 8:
                 return True
-            if node.tag == _W + "color" and light_background("#" + (node.get(_W + "val") or "").lower()):
+            if node.tag == _W + "color" and not dark_fill and light_background(
+                    "#" + (node.get(_W + "val") or "").lower()):
                 return True
-        return False
+        return any(hides(region) for region in properties.findall(_conditional))
 
     defaults = styles.find(_W + "docDefaults")
     if defaults is not None and hides(defaults):

@@ -92,6 +92,7 @@ def _word(path, edit=lambda document: None):
 
 
 def test_hidden_word_style_size_and_color_are_refused(tmp_path):
+    pytest.importorskip("docx")
     from docx.enum.style import WD_STYLE_TYPE
     from docx.shared import Pt
 
@@ -106,6 +107,7 @@ def test_hidden_word_style_size_and_color_are_refused(tmp_path):
 
 
 def test_hidden_word_style_color_is_refused(tmp_path):
+    pytest.importorskip("docx")
     from docx.enum.style import WD_STYLE_TYPE
     from docx.shared import RGBColor
 
@@ -120,6 +122,7 @@ def test_hidden_word_style_color_is_refused(tmp_path):
 
 
 def test_hidden_word_style_propagates_through_based_on(tmp_path):
+    pytest.importorskip("docx")
     from docx.enum.style import WD_STYLE_TYPE
     from docx.shared import Pt
 
@@ -136,6 +139,7 @@ def test_hidden_word_style_propagates_through_based_on(tmp_path):
 
 
 def test_hidden_word_doc_defaults_are_refused(tmp_path):
+    pytest.importorskip("docx")
     from docx.oxml import parse_xml
     from docx.oxml.ns import nsdecls
 

@@ -83,8 +83,26 @@ def _locator(
 
 #: Comments and script/style content are never rendered, so a citation
 #: must not be allowed to resolve inside them, as the HTML path already
-#: requires for comments and script/style tags.
-_HIDDEN_MARKDOWN_HTML = re.compile(r"(?is)<!--.*?-->|<(script|style)\b[^>]*>.*?</\1\s*>")
+#: requires for comments and script/style tags. A tag name needs a real
+#: delimiter after it, not a word boundary, so "script-thing" is not
+#: mistaken for "script".
+_HIDDEN_HTML_OPEN = re.compile(
+    r'(?i)(?P<open><!--|<script(?=[\s/>])|<style(?=[\s/>]))|(?P<quoted>="[^"\n]*"|=\'[^\'\n]*\')'
+)
+_COMMENT_CLOSE = re.compile(r"-->")
+_SCRIPT_CLOSE = re.compile(r"(?i)</script\s*>")
+_STYLE_CLOSE = re.compile(r"(?i)</style\s*>")
+#: A list item's own marker, so a following indented line is judged against
+#: the item's content column, not column zero.
+_LIST_MARKER = re.compile(r" *([-*+]|\d{1,9}[.)])( +|$)")
+
+
+def _is_escaped(text: str, index: int) -> bool:
+    """An odd run of backslashes right before ``index`` escapes it."""
+    count = 0
+    while index - count - 1 >= 0 and text[index - count - 1] == "\\":
+        count += 1
+    return count % 2 == 1
 
 
 def _markdown_masks(source: str):
@@ -92,18 +110,77 @@ def _markdown_masks(source: str):
     literal = bytearray(len(source))
     syntax = bytearray(len(source))
     fence = None
+    #: The closing pattern for an HTML comment/script/style opened by a
+    #: prior line and not yet closed; indentation inside it is still
+    #: comment content, not a code block.
+    hidden = None
     offset = 0
     # An indented code block starts only at a blank line or document start,
     # or continues a block already open; it never interrupts a paragraph.
     indent_active = False
     prev_blank = True
+    #: The content column of the list item a following indented line may
+    #: continue; short of that column it is the item's own paragraph text.
+    list_indent = None
 
     def mark(mask, start, end):
         mask[start:end] = b"\x01" * (end - start)
 
+    def scan_text(body, body_offset):
+        """Mark inline code spans and hidden HTML in one forward pass.
+
+        Each opener's closer is searched for once; a region left open at
+        the end of the line is resumed on the next one instead of being
+        rescanned from its start, so malformed input cannot be quadratic.
+        """
+        nonlocal hidden
+        code_spans = []
+        for code in re.finditer(r"(?<![\\`])(`+)(?!`)(.+?)(?<!`)\1(?!`)", body):
+            mark(literal, body_offset + code.start(), body_offset + code.end())
+            mark(syntax, body_offset + code.start(), body_offset + code.start(2))
+            mark(syntax, body_offset + code.end(2), body_offset + code.end())
+            code_spans.append((code.start(), code.end()))
+        pos = 0
+        while True:
+            token = _HIDDEN_HTML_OPEN.search(body, pos)
+            if token is None:
+                return
+            start = token.start()
+            if any(code_start <= start < code_end for code_start, code_end in code_spans):
+                pos = token.end()
+                continue
+            if token.group("quoted") or _is_escaped(body, start):
+                pos = token.end()
+                continue
+            opener = token.group("open")
+            if opener.lower() == "<!--":
+                closer = _COMMENT_CLOSE
+            elif opener[1:].lower().startswith("script"):
+                closer = _SCRIPT_CLOSE
+            else:
+                closer = _STYLE_CLOSE
+            close = closer.search(body, token.end())
+            if close is None:
+                mark(syntax, body_offset + start, body_offset + len(body))
+                hidden = closer
+                return
+            mark(syntax, body_offset + start, body_offset + close.end())
+            pos = close.end()
+
     for line in source.splitlines(keepends=True):
         body = line.rstrip("\r\n")
         end = offset + len(body)
+        if hidden is not None:
+            close = hidden.search(body)
+            if close is None:
+                mark(syntax, offset, end)
+            else:
+                mark(syntax, offset, offset + close.end())
+                hidden = None
+                indent_active = prev_blank = False
+                scan_text(body[close.end():], offset + close.end())
+            offset += len(line)
+            continue
         marker = re.match(r" {0,3}(`{3,}|~{3,})(.*)$", body)
         if fence:
             if (marker and marker[1][0] == fence[0] and len(marker[1]) >= len(fence)
@@ -121,27 +198,30 @@ def _markdown_masks(source: str):
             blank = not body.strip()
             if blank:
                 prev_blank = True
-            elif re.match(r" {4}|\t", body) and (prev_blank or indent_active):
-                mark(literal, offset, end)
-                indent_active, prev_blank = True, False
             else:
-                indent_active = prev_blank = False
-                for match in re.finditer(r"(?<![\\`])(`+)(?!`)(.+?)(?<!`)\1(?!`)", body):
-                    mark(literal, offset + match.start(), offset + match.end())
-                    mark(syntax, offset + match.start(), offset + match.start(2))
-                    mark(syntax, offset + match.end(2), offset + match.end())
+                leading = len(body) - len(body.lstrip(" "))
+                threshold = 4 + (list_indent or 0)
+                if (body.startswith("\t") or leading >= threshold) and (prev_blank or indent_active):
+                    mark(literal, offset, end)
+                    indent_active, prev_blank = True, False
+                else:
+                    indent_active = prev_blank = False
+                    item = _LIST_MARKER.match(body)
+                    if item:
+                        list_indent = item.end() if item.end() < len(body) else item.end(1) + 1
+                    elif list_indent is not None and leading < list_indent:
+                        list_indent = None
+                    scan_text(body, offset)
         offset += len(line)
     if fence:
         raise DocumentError("Unclosed Markdown code fence")
+    if hidden is not None:
+        raise DocumentError("Unclosed HTML comment or script/style in Markdown")
     masked = "".join(" " if literal[i] or syntax[i] else c for i, c in enumerate(source))
     # Reference definitions, blockquote prefixes and tag attributes cannot
     # supply the first occurrence of a quoted passage.
     for match in re.finditer(r"(?m)^ {0,3}(?:\[[^\]\n]+\]:[^\n]*|(?:> *)+)|</?[a-zA-Z][\w:-]*(?:\s+[^<>\n]*)?/?>", masked):
         mark(syntax, *match.span())
-    for match in _HIDDEN_MARKDOWN_HTML.finditer(masked):
-        mark(syntax, *match.span())
-    if re.search(r"(?i)<!--|<script\b|<style\b", _HIDDEN_MARKDOWN_HTML.sub("", masked)):
-        raise DocumentError("Unclosed HTML comment or script/style in Markdown")
     return masked, literal, syntax
 
 
