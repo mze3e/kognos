@@ -20,12 +20,14 @@ HIDING = [
     "text-indent:9999px", "padding-left:5000%", "transform:scale(0)", "clip:rect(0,0,0,0)",
     "clip-path:inset(100%)", "filter:opacity(0)", "mask:none", "letter-spacing:-1em", "z-index:-1",
     "content:'x'", "font-family:url(blank)", "font-family:--blank", "background:rgb(999, 999, 0)", "width:5", "visibility", "color", "/* open", "a{b:c}",
+    "display:table-column", "display:table-column-group", "font-size:0.5rem",
 ]
 READABLE = [
     "", ";", "text-align:center; font-weight:bold", "opacity:1", "opacity:1.0", "color:#333", "color:rgb(10, 20, 30)",
     "color:inherit", "background:#ffffff;color:#000", "background-color:transparent", "margin:0 auto",
     "margin:1em 0 2px", "padding:10px 5%", "font-size:12pt", "font-size:large", "line-height:1.5",
     "border:1px solid #ccc", "width:100%", "max-width:800px", "display:table-cell", "font-family:'Open Sans', serif",
+    "font-size:1rem", "font-size:2rem",
     "/* note */ color:navy", "page-break-after:always", "overflow:auto", "visibility:visible",
     "text-decoration:underline", "text-decoration:none", "orphans:2;widows:2",
 ]

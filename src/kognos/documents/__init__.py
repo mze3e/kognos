@@ -20,21 +20,21 @@ def parse_document(source: Path | str, *, document: str | None = None) -> list[P
     with TemporaryDirectory() as directory:
         snapshot = Path(directory) / ("input" + path.suffix.lower())
         snapshot.write_bytes(path.read_bytes())
-        text = source_text(snapshot)
-        if snapshot.suffix in {".md", ".markdown", ".htm", ".html"}:
-            from .chunker import _VisibleHTML
-            view = _VisibleHTML(text, markdown=snapshot.suffix in {".md", ".markdown"})
-            if view.images:
-                snapshot.write_bytes(view.conversion_source().encode("utf-8"))
         try:
+            text = source_text(snapshot)
+            if snapshot.suffix in {".md", ".markdown", ".htm", ".html"}:
+                from .chunker import _VisibleHTML
+                view = _VisibleHTML(text, markdown=snapshot.suffix in {".md", ".markdown"})
+                if view.images:
+                    snapshot.write_bytes(view.conversion_source().encode("utf-8"))
             root = convert_path(snapshot)
+            passages = chunk(root, document=reference, source=text, suffix=snapshot.suffix)
+            if snapshot.suffix == ".docx" and (context := docx_context(snapshot)):
+                passages = [replace(item, document_context=context) for item in passages]
         except DocumentError:
             raise
         except Exception as exc:
-            raise DocumentError("Document conversion failed") from exc
-        passages = chunk(root, document=reference, source=text, suffix=snapshot.suffix)
-        if snapshot.suffix == ".docx" and (context := docx_context(snapshot)):
-            passages = [replace(item, document_context=context) for item in passages]
+            raise DocumentError("Document could not be parsed") from exc
     if not passages:
         raise DocumentError("No passages could be located in the source")
     return passages
