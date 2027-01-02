@@ -84,6 +84,7 @@ class SqliteIndex:
         self.max_results: int | None = None  # A limit on links and matching lines, for callers who also write notes.
         self.db_path = str(db_path)
         self.conn = sqlite3.connect(self.db_path)
+        self.conn.execute("PRAGMA temp_store = MEMORY")
         self.conn.row_factory = sqlite3.Row
         self.conn.executescript("""
         CREATE TABLE IF NOT EXISTS notes (note_id TEXT PRIMARY KEY, path TEXT, title TEXT, ontology_class TEXT, collection TEXT, classification TEXT, owner TEXT, source_ref TEXT, approval_status TEXT, retention_date TEXT, supersedes TEXT, content_hash TEXT, valid_from TEXT, valid_to TEXT, recorded_at TEXT, recorded_until TEXT, playbook_key TEXT, version TEXT, published_at TEXT, body TEXT, raw_text TEXT, indexed_at TEXT);
@@ -619,14 +620,37 @@ class SqliteIndex:
         eligible = self._eligible_sections(filters)
         if not eligible: return []
         expression = " OR ".join('"' + token.replace('"', '""') + '"' for token in tokens)
-        sql = "SELECT notes_fts.note_id, notes_fts.anchor, bm25(notes_fts) AS rank FROM notes_fts WHERE notes_fts MATCH ? ORDER BY rank, notes_fts.note_id, notes_fts.anchor"
+        # BM25 uses corpus-wide statistics even when SQL filters its results.
+        # Build the ranking corpus from the authorized snapshot only.
         hits = []
-        for row in self.conn.execute(sql, (expression,)):
-            pair = eligible.get((row[0], row[1]))
-            if not pair: continue
-            n, s = pair
-            hits.append(SearchHit(n["note_id"], n["path"], s["anchor"], n["title"], s["classification"], n["content_hash"], s["body"], -row[2]))
-            if len(hits) >= limit: break
+        # Short circuit misses without reading bodies or scoring the global index.
+        candidates = self.conn.execute(
+            "SELECT note_id, anchor FROM notes_fts WHERE notes_fts MATCH ?", (expression,))
+        try:
+            if not any((row[0], row[1]) in eligible for row in candidates):
+                return []
+        finally:
+            candidates.close()
+        # A cancelled SQLite write can roll back even an enclosing savepoint.
+        # Keep all scratch writes off the caller's (possibly read-only) connection.
+        ranking = sqlite3.connect(":memory:")
+        try:
+            ranking.execute("PRAGMA temp_store = MEMORY")
+            ranking.execute("CREATE VIRTUAL TABLE temp.scoped USING fts5(note_id UNINDEXED, anchor UNINDEXED, title, collection, body)")
+            ranking.executemany("INSERT INTO temp.scoped VALUES (?,?,?,?,?)", (
+                (note_id, anchor, note["title"] or note_id, note["collection"],
+                 section["heading"] + " " + section["body"])
+                for (note_id, anchor), (note, section) in eligible.items()
+            ))
+            rows = ranking.execute(
+                "SELECT note_id, anchor, bm25(scoped) AS rank FROM temp.scoped WHERE scoped MATCH ? "
+                "ORDER BY rank, note_id, anchor LIMIT ?", (expression, min(limit, len(eligible))))
+            for note_id, anchor, rank in rows:
+                note, section = eligible[note_id, anchor]
+                hits.append(SearchHit(note_id, note["path"], anchor, note["title"],
+                                      section["classification"], note["content_hash"], section["body"], -rank))
+        finally:
+            ranking.close()
         return hits
 
     def search_vector(self, query_vector: Sequence[float], *, limit: int = 10, filters: CatalogFilter | None = None, min_score: float = 0.0) -> list[SearchHit]:
