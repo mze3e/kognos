@@ -184,7 +184,7 @@ def test_heading_anchor_directories_and_symlinks(tmp_path):
 def test_packaging_and_documentation():
     import tomllib
     project = tomllib.loads(Path('pyproject.toml').read_text())['project']
-    assert project['version'] == '0.2.0' and project['dependencies'] == []
+    assert project['version'] == '0.2.1' and project['dependencies'] == []
     assert {'openai', 'local-embeddings'} <= set(project['optional-dependencies'])
     assert 'Retrieval and indexing' in Path('README.md').read_text()
 
